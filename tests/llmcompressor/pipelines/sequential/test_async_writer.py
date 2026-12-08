@@ -20,7 +20,10 @@ from llmcompressor.pipelines.sequential.async_cache import (
     AsyncDiskCache,
     offload_module,
 )
-from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
+from llmcompressor.pipelines.sequential.async_writer import (
+    AsyncWriter,
+    StreamingCheckpoint,
+)
 from tests.testing_utils import torchrun
 
 
@@ -94,32 +97,39 @@ def test_streamed_update_preserves_shard_neighbors_and_nonpersistent_buffers(tmp
         writer.abort()
 
 
-def test_intermediate_pass_keeps_regular_offloads_and_restores_policy(tmp_path):
-    writer = AsyncWriter(output_dir=tmp_path, streaming_save=True)
+def test_completed_checkpoint_stops_worker_and_rejects_tensor_updates(tmp_path):
+    from llmcompressor.pipelines.sequential.async_cache import detach_async_writer
+
+    model = torch.nn.Linear(4, 4)
+    model.register_buffer("scratch", torch.zeros(4), persistent=False)
+    writer = AsyncWriter(
+        output_dir=tmp_path / "checkpoint", stage="quant_stage", streaming_save=True
+    )
     try:
-        with pytest.raises(RuntimeError, match="interrupted pass"):
-            with writer.offload_only():
-                assert not writer.checkpoint_writes_enabled
-                with pytest.raises(RuntimeError, match="intermediate pass"):
-                    writer.add_tensor("intermediate", torch.zeros(4))
-                path, key = writer.write_tensor(
-                    "weight",
-                    torch.zeros(4),
-                    cache_path=str(tmp_path / "cache.safetensors"),
-                )
-                writer.wait(path)
-                torch.testing.assert_close(load_file(path)[key], torch.zeros(4))
-                with writer.offload_only():
-                    assert not writer.checkpoint_writes_enabled
-                assert not writer.checkpoint_writes_enabled
-                raise RuntimeError("interrupted pass")
-        assert writer.checkpoint_writes_enabled
-        path, key = writer.write_tensor(
-            "weight", torch.ones(4), cache_path=str(tmp_path / "unused.safetensors")
-        )
-        writer.wait_all()
-        writer.validate_coverage({"weight"})
-        torch.testing.assert_close(load_file(path)[key], torch.ones(4))
+        with writer.batch():
+            offload_module(
+                model,
+                async_writer=writer,
+                module_name="layer",
+                onload_device="cpu",
+                offload_device="disk",
+                offload_dir=tmp_path / "offload",
+            )
+        checkpoint = writer.finish_checkpoint()
+        detach_async_writer(model, writer)
+        assert not writer._thread.is_alive()
+        assert checkpoint.output_dir == (tmp_path / "checkpoint/quant_stage").resolve()
+        assert model._parameters.async_writer is None
+        expected = model.weight.clone()
+        with pytest.raises(RuntimeError, match="read-only after calibration"):
+            update_offload_parameter(model, "weight", torch.ones(4, 4))
+        with pytest.raises(RuntimeError, match="read-only after calibration"):
+            del model._parameters["weight"]
+        torch.testing.assert_close(model.weight, expected)
+        update_offload_parameter(model, "scratch", torch.ones(4))
+        torch.testing.assert_close(model.scratch, torch.ones(4))
+        checkpoint.publish()
+        assert (checkpoint.output_dir / checkpoint.INDEX_NAME).is_file()
     finally:
         writer.abort()
 
@@ -263,11 +273,11 @@ def test_distributed_sequential_save_uses_ct_main(tmp_path, streaming_save):
     try:
         run.apply_recipe_modifiers(data)
         expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
-        model.save_pretrained(directory / "checkpoint", _async_writer=run.async_writer)
+        model.save_pretrained(directory / "checkpoint")
         saved = {}
         for shard in (directory / "checkpoint").glob("*.safetensors"):
             saved.update(load_file(shard))
         torch.testing.assert_close(saved, expected, rtol=0, atol=0)
     finally:
-        if run.async_writer is not None:
-            run.async_writer.abort()
+        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+            checkpoint.abort()

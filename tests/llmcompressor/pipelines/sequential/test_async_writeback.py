@@ -19,14 +19,17 @@ from transformers import (
 from llmcompressor.entrypoints.oneshot import Oneshot
 from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
-from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
+from llmcompressor.pipelines.sequential.async_writer import (
+    AsyncWriter,
+    StreamingCheckpoint,
+)
 
 
 @pytest.mark.parametrize("config_cls", [LlamaConfig, Gemma2Config, Qwen3MoeConfig])
 @pytest.mark.parametrize("disk_offload", [False, True])
 @pytest.mark.parametrize("streaming_save", [False, True])
 def test_restructured_checkpoint_matches_calibrated_model(
-    tmp_path, monkeypatch, config_cls, disk_offload, streaming_save
+    tmp_path, monkeypatch, config_cls, disk_offload, streaming_save, async_writers
 ):
     """Async writes retain calibrated experts, restored norms, and all saved keys."""
     torch.manual_seed(42)
@@ -93,8 +96,9 @@ def test_restructured_checkpoint_matches_calibrated_model(
     data = DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
     try:
         run.apply_recipe_modifiers(data)
-        assert isinstance(run.async_writer, AsyncWriter)
-        assert run.async_writer.streaming_save is streaming_save
+        assert len(async_writers) == 1
+        assert async_writers[0].streaming_save is streaming_save
+        assert not async_writers[0]._thread.is_alive()
         expected = {
             name: tensor.detach().clone() for name, tensor in model.state_dict().items()
         }
@@ -102,7 +106,7 @@ def test_restructured_checkpoint_matches_calibrated_model(
         # checks for them. Ordinary disk offload must still submit async writes.
         if not streaming_save:
             assert bool(submitted) is disk_offload
-        model.save_pretrained(output_dir, _async_writer=run.async_writer)
+        model.save_pretrained(output_dir)
 
         index_path = output_dir / "model.safetensors.index.json"
         if streaming_save:
@@ -114,13 +118,13 @@ def test_restructured_checkpoint_matches_calibrated_model(
         torch.testing.assert_close(saved, expected, rtol=0, atol=0)
         assert (output_dir / "config.json").is_file()
     finally:
-        if run.async_writer is not None:
-            run.async_writer.abort()
+        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+            checkpoint.abort()
 
 
 @pytest.mark.parametrize("fail_save", [False, True])
-def test_regular_writer_stays_open_through_save_and_detaches_on_exit(
-    tmp_path, monkeypatch, fail_save
+def test_regular_writer_closes_before_save_and_detaches_on_exit(
+    tmp_path, monkeypatch, fail_save, async_writers
 ):
     config = LlamaConfig(
         vocab_size=32,
@@ -156,10 +160,13 @@ def test_regular_writer_stays_open_through_save_and_detaches_on_exit(
     )
     observed = []
 
-    def save(*, async_writer, **kwargs):
-        observed.append(async_writer)
-        assert async_writer._thread.is_alive()
-        assert not async_writer.streaming_save
+    def save(**kwargs):
+        assert "async_writer" not in kwargs
+        assert len(async_writers) == 1
+        writer = async_writers[0]
+        observed.append(writer)
+        assert not writer._thread.is_alive()
+        assert not writer.streaming_save
         if fail_save:
             raise RuntimeError("injected save failure")
 
@@ -171,8 +178,8 @@ def test_regular_writer_stays_open_through_save_and_detaches_on_exit(
             run()
     else:
         run()
-    assert observed == [run.async_writer]
-    assert not run.async_writer._thread.is_alive()
+    assert observed == async_writers
+    assert not async_writers[0]._thread.is_alive()
     for module in model.modules():
         for cache in (module._parameters, module._buffers):
             assert getattr(cache, "async_writer", None) is None

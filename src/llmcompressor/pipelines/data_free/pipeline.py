@@ -14,7 +14,6 @@ from llmcompressor.utils.dev import get_main_device
 
 if TYPE_CHECKING:
     from llmcompressor.args.dataset_arguments import DatasetArguments
-    from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
     from llmcompressor.pipelines.sequential.restructure import RestructureHandler
 
 __all__ = ["DataFreePipeline"]
@@ -28,7 +27,11 @@ class DataFreePipeline(CalibrationPipeline):
         dataloader: Optional[DataLoader],
         dataset_args: "DatasetArguments",
         restructure_handler: "RestructureHandler",
-        async_writer: "AsyncWriter | None" = None,
+        *,
+        streaming_save: bool = False,
+        output_dir: str | None = None,
+        stage: str | None = None,
+        save_compressed: bool = True,
     ):
         """
         A pipeline for data-free calibration
@@ -37,9 +40,13 @@ class DataFreePipeline(CalibrationPipeline):
         :param dataloader: loads data for calibration
         :param dataset_args: dataset arguments relevant to pipelines
         :param restructure_handler: handler prepared before modifier initialization
-        :param async_writer: accepted for pipeline composition; data-free offloads
+        :param streaming_save: accepted for composition; data-free offloads and saving
             keep their existing synchronous behavior
+        :param output_dir: base checkpoint directory (unused)
+        :param stage: optional recipe stage (unused)
+        :param save_compressed: whether the saved checkpoint is compressed (unused)
         """
+        model.__dict__.pop("_llmcompressor_checkpoint", None)
         # some ops are still performed on the model by modifiers
         # we want those ops to occur on the GPU
         onload_device = get_main_device()

@@ -76,7 +76,11 @@ class SequentialPipeline(CalibrationPipeline):
         dataloader: DataLoader,
         dataset_args: "DatasetArguments",
         restructure_handler: RestructureHandler,
-        async_writer: AsyncWriter | None = None,
+        *,
+        streaming_save: bool = False,
+        output_dir: str | None = None,
+        stage: str | None = None,
+        save_compressed: bool = True,
     ):
         """
         Run a sequential data pipeline according to the following steps:
@@ -101,17 +105,44 @@ class SequentialPipeline(CalibrationPipeline):
         :param dataloader: loads data for calibration
         :param dataset_args: dataset arguments relevant to pipelines
         :param restructure_handler: handler prepared before modifier initialization
-        :param async_writer: shared writer owned by the enclosing run
+        :param streaming_save: write checkpoint shards during the final calibration pass
+        :param output_dir: base checkpoint directory
+        :param stage: optional recipe-stage subdirectory
+        :param save_compressed: whether the saved checkpoint is compressed
         """
-        _logger = logger.patch(lambda r: r.update(function="SequentialPipeline"))
+        if streaming_save:
+            if not dataset_args.layerwise_compression:
+                raise ValueError("streaming_save requires layerwise_compression=True")
+            if not save_compressed:
+                raise ValueError("streaming_save requires save_compressed=True")
+            if getattr(model, "_hf_peft_config_loaded", False):
+                raise ValueError(
+                    "streaming_save does not support PEFT adapter checkpoints"
+                )
 
+        with AsyncWriter(
+            output_dir=output_dir, stage=stage, streaming_save=streaming_save
+        ) as async_writer:
+            model.__dict__.pop("_llmcompressor_checkpoint", None)
+            try:
+                SequentialPipeline._run(
+                    model, dataloader, dataset_args, restructure_handler, async_writer
+                )
+                if streaming_save:
+                    async_writer.finish_checkpoint().attach(model)
+            finally:
+                detach_async_writer(model, async_writer)
+
+    @staticmethod
+    def _run(
+        model: torch.nn.Module,
+        dataloader: DataLoader,
+        dataset_args: "DatasetArguments",
+        restructure_handler: RestructureHandler,
+        async_writer: AsyncWriter,
+    ):
+        _logger = logger.patch(lambda r: r.update(function="SequentialPipeline"))
         session = active_session()
-        if (
-            async_writer is not None
-            and async_writer.checkpoint_writes_enabled
-            and not dataset_args.layerwise_compression
-        ):
-            raise ValueError("streaming_save requires layerwise_compression=True")
 
         # prepare model for sequential onloading
         onload_device = get_main_device()
@@ -203,11 +234,6 @@ class SequentialPipeline(CalibrationPipeline):
                 dataset_args, "stage_weights_in_pinned_memory", False
             )
 
-            # Oneshot owns the writer through finalization and saving. Direct
-            # pipeline callers receive the same writer for this pipeline's lifetime.
-            if async_writer is None:
-                async_writer = stack.enter_context(AsyncWriter())
-                stack.callback(detach_async_writer, model, async_writer)
             distributed_writeback_group = create_distributed_writeback_group(stack)
             # A single worker preserves staging order and bounds staged memory.
             stage_executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
@@ -365,11 +391,12 @@ class SequentialPipeline(CalibrationPipeline):
                 persistent_offload_kwargs,
                 async_writer=async_writer,
             )
-            # Finalization may read/update disk-backed parameters directly, so
-            # submit the final partial checkpoint shard before running callbacks.
+            # Calibration-end callbacks may read/update disk-backed parameters,
+            # so submit the partial checkpoint shard before running them.
             flush_async_writer(async_writer, distributed_writeback_group)
 
-            # Check coverage without materializing disk-offloaded parameters.
-            validate_streaming_checkpoint(model, async_writer)
-
+            # Calibration-end callbacks may finish qparams for modules outside
+            # the selected targets. Finish these updates before freezing shards.
             LifecycleCallbacks.calibration_end()
+            flush_async_writer(async_writer, distributed_writeback_group)
+            validate_streaming_checkpoint(model, async_writer)

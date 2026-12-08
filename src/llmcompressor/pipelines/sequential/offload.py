@@ -172,7 +172,7 @@ def subgraph_offload_modules(
             module_kwargs = get_cache_init_kwargs(module)
             if default is not None:
                 module_kwargs.update(default)
-        if async_writer is not None and async_writer.checkpoint_writes_enabled:
+        if async_writer is not None and async_writer.streaming_save:
             module_kwargs["offload_device"] = "disk"
             if module_kwargs.get("offload_dir") is None:
                 output_dir = async_writer.output_dir

@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,95 @@ def _size_in_bytes(size: int | str) -> int:
 _ShardJob = tuple[Path, dict[str, torch.Tensor], threading.Event]
 
 
+@dataclass
+class StreamingCheckpoint:
+    """Completed shards retained for metadata saving, without a running worker."""
+
+    output_dir: Path
+    run_id: str
+    weight_map: dict[str, str]
+    tensor_sizes: dict[str, tuple[int, int]]
+    is_source: bool
+    published: bool = False
+
+    INDEX_NAME = "model.safetensors.index.json"
+    SHARD_PREFIX = "model-streaming-"
+    MODEL_ATTRIBUTE = "_llmcompressor_checkpoint"
+
+    def owns_path(self, path: str | os.PathLike) -> bool:
+        candidate = Path(path)
+        return (
+            candidate.parent.resolve() == self.output_dir
+            and candidate.name.startswith(self.SHARD_PREFIX)
+        )
+
+    def attach(self, model: torch.nn.Module) -> None:
+        setattr(model, self.MODEL_ATTRIBUTE, self)
+        # Keep incomplete shards readable while the model owns their handles,
+        # and remove them if the model is discarded without a successful save.
+        weakref.finalize(model, self.abort)
+
+    @contextlib.contextmanager
+    def saving(self, output_dir: str | os.PathLike):
+        if Path(output_dir).expanduser().resolve() != self.output_dir:
+            raise ValueError(f"Streaming checkpoint must be saved to {self.output_dir}")
+        try:
+            yield
+        except BaseException:
+            self.abort()
+            raise
+
+    def publish(self) -> None:
+        """Atomically publish the index after model metadata has been saved."""
+        if not self.is_source:
+            return
+        if not self.weight_map:
+            raise ValueError("Streaming checkpoint contains no tensors")
+        index = {
+            "metadata": {
+                "total_parameters": sum(
+                    count for count, _ in self.tensor_sizes.values()
+                ),
+                "total_size": sum(size for _, size in self.tensor_sizes.values()),
+            },
+            "weight_map": self.weight_map,
+        }
+        index_path = self.output_dir / self.INDEX_NAME
+        temporary = index_path.with_name(f".{index_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(index, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            os.replace(temporary, index_path)
+            self.published = True
+        finally:
+            temporary.unlink(missing_ok=True)
+
+        keep = set(self.weight_map.values())
+        for old_shard in self.output_dir.glob(f"{self.SHARD_PREFIX}*.safetensors"):
+            if old_shard.name not in keep:
+                old_shard.unlink(missing_ok=True)
+        for old_shard in self.output_dir.glob("model-?????-of-?????.safetensors"):
+            old_shard.unlink(missing_ok=True)
+        for name in (
+            "model_mtp.safetensors",
+            "model_backbone.safetensors",
+            "model.safetensors",
+        ):
+            (self.output_dir / name).unlink(missing_ok=True)
+        logger.info(
+            "Streamed {} tensors into {} checkpoint shards",
+            len(self.weight_map),
+            len(keep),
+        )
+
+    def abort(self) -> None:
+        if self.is_source and not self.published:
+            pattern = f"{self.SHARD_PREFIX}{self.run_id}-*.safetensors*"
+            for path in self.output_dir.glob(pattern):
+                path.unlink(missing_ok=True)
+
+
 class AsyncWriter:
     """Write disk-offload snapshots and optional checkpoint shards asynchronously.
 
@@ -63,8 +153,8 @@ class AsyncWriter:
     continue to use disk-offload files through this same worker.
     """
 
-    INDEX_NAME = "model.safetensors.index.json"
-    SHARD_PREFIX = "model-streaming-"
+    INDEX_NAME = StreamingCheckpoint.INDEX_NAME
+    SHARD_PREFIX = StreamingCheckpoint.SHARD_PREFIX
 
     def __init__(
         self,
@@ -72,6 +162,7 @@ class AsyncWriter:
         defer_errors: bool | None = None,
         *,
         output_dir: str | os.PathLike | None = None,
+        stage: str | None = None,
         streaming_save: bool = False,
         max_shard_size: int | str = "20GB",
     ):
@@ -94,12 +185,11 @@ class AsyncWriter:
 
         self._defer_errors = bool(defer_errors)
         self.streaming_save = streaming_save
-        self._checkpoint_writes_enabled = True
-        # Set on every rank once a final sequential pass validates its checkpoint.
-        # Runs ending in data-free execution use the ordinary save path instead.
-        self.checkpoint_ready = False
+        self.checkpoint: StreamingCheckpoint | None = None
         self.output_dir = (
-            Path(output_dir).expanduser().resolve()
+            (Path(output_dir) / stage if stage is not None else Path(output_dir))
+            .expanduser()
+            .resolve()
             if streaming_save and output_dir is not None
             else None
         )
@@ -130,7 +220,6 @@ class AsyncWriter:
         self._current_size = 0
         self._shard_number = 0
         self._in_batch = False
-        self._published = False
         self._thread = threading.Thread(
             target=self._run, name="llmcompressor-async-writer", daemon=True
         )
@@ -289,20 +378,6 @@ class AsyncWriter:
         with self._condition:
             return self._active_batch is not None
 
-    @property
-    def checkpoint_writes_enabled(self) -> bool:
-        return self.streaming_save and self._checkpoint_writes_enabled
-
-    @contextlib.contextmanager
-    def offload_only(self) -> Iterator[None]:
-        """Keep intermediate modifier passes in regular offload storage."""
-        previous = self._checkpoint_writes_enabled
-        self._checkpoint_writes_enabled = False
-        try:
-            yield
-        finally:
-            self._checkpoint_writes_enabled = previous
-
     def write_tensor(
         self,
         name: str | None,
@@ -317,7 +392,7 @@ class AsyncWriter:
                 return self.write_tensor(
                     name, tensor, cache_path=cache_path, persistent=persistent
                 )
-        if self.checkpoint_writes_enabled and persistent:
+        if self.streaming_save and persistent:
             if name is None:
                 raise ValueError("Checkpoint tensors require a model tensor name")
             return self.add_tensor(name, tensor)
@@ -381,10 +456,6 @@ class AsyncWriter:
         """Snapshot a model tensor and return its assigned shard path and key."""
         if not self.streaming_save:
             raise RuntimeError("Checkpoint tensors require streaming_save=True")
-        if not self._checkpoint_writes_enabled:
-            raise RuntimeError(
-                "Checkpoint tensors cannot be added by an intermediate pass"
-            )
         assert self.output_dir is not None
         if not self.is_source:
             raise RuntimeError("Only the source rank can submit checkpoint tensors")
@@ -465,7 +536,11 @@ class AsyncWriter:
         )
 
     def update_tensor(self, path: str | os.PathLike, name: str, tensor: torch.Tensor):
-        """Atomically replace a tensor in a streamed shard after finalization."""
+        """Atomically replace a tensor while calibration is still running."""
+        if self.checkpoint is not None:
+            raise RuntimeError(
+                "Streaming checkpoint tensors are read-only after calibration"
+            )
         if not self.is_checkpoint_path(path):
             raise ValueError(f"Not a streamed checkpoint shard: {path}")
         if not self.is_source:
@@ -547,56 +622,25 @@ class AsyncWriter:
                 + ". Ensure every saved tensor belongs to a traced subgraph."
             )
 
-    def publish(self) -> None:
-        """Write the checkpoint index after all shard files have completed."""
+    def finish_checkpoint(self) -> StreamingCheckpoint:
+        """Stop the worker and hand completed, immutable shards to saving."""
         if not self.streaming_save:
-            raise RuntimeError("Publishing requires streaming_save=True")
-        self.wait_all()
-        if self.is_source:
-            assert self.output_dir is not None
-            if not self._weight_map:
-                raise ValueError("Streaming checkpoint contains no tensors")
-
-            total_size = sum(size for _, size in self._tensor_sizes.values())
-            total_parameters = sum(count for count, _ in self._tensor_sizes.values())
-            index = {
-                "metadata": {
-                    "total_parameters": total_parameters,
-                    "total_size": total_size,
-                },
-                "weight_map": self._weight_map,
-            }
-            index_path = self.output_dir / self.INDEX_NAME
-            temp_path = index_path.with_name(
-                f".{index_path.name}.{uuid.uuid4().hex}.tmp"
+            raise RuntimeError("Checkpoint preparation requires streaming_save=True")
+        if self.checkpoint is None:
+            self.wait_all()
+            self.close()
+            assert self.output_dir is not None and self.run_id is not None
+            self.checkpoint = StreamingCheckpoint(
+                self.output_dir,
+                self.run_id,
+                self._weight_map.copy(),
+                self._tensor_sizes.copy(),
+                self.is_source,
             )
-            try:
-                temp_path.write_text(
-                    json.dumps(index, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8",
-                )
-                os.replace(temp_path, index_path)
-                self._published = True
-            finally:
-                if temp_path.exists():
-                    temp_path.unlink()
+        return self.checkpoint
 
-            keep = set(self._weight_map.values())
-            for old_shard in self.output_dir.glob(f"{self.SHARD_PREFIX}*.safetensors"):
-                if old_shard.name not in keep:
-                    old_shard.unlink(missing_ok=True)
-            for old_shard in self.output_dir.glob("model-?????-of-?????.safetensors"):
-                old_shard.unlink(missing_ok=True)
-            (self.output_dir / "model_mtp.safetensors").unlink(missing_ok=True)
-            (self.output_dir / "model_backbone.safetensors").unlink(missing_ok=True)
-            (self.output_dir / "model.safetensors").unlink(missing_ok=True)
-            logger.info(
-                "Streamed {} tensors into {} checkpoint shards",
-                len(self._weight_map),
-                len(keep),
-            )
-
-        self.close()
+    def publish(self) -> None:
+        self.finish_checkpoint().publish()
 
     def abort(self) -> None:
         """Stop the worker and remove checkpoint shards from an incomplete run."""
@@ -608,7 +652,10 @@ class AsyncWriter:
             self.close()
         except Exception:
             pass
-        if not self.streaming_save or not self.is_source or self._published:
+        if self.checkpoint is not None:
+            self.checkpoint.abort()
+            return
+        if not self.streaming_save or not self.is_source:
             return
         assert self.output_dir is not None and self.run_id is not None
         pattern = f"{self.SHARD_PREFIX}{self.run_id}-*.safetensors*"
@@ -690,7 +737,10 @@ class AsyncWriter:
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         try:
-            self.close()
+            if exc_value is not None:
+                self.abort()
+            else:
+                self.close()
         except BaseException as error:
             if exc_value is None:
                 raise

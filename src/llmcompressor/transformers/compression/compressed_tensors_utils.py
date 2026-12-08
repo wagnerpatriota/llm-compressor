@@ -4,7 +4,7 @@ import os
 import shutil
 import tempfile
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 
 import torch
@@ -120,7 +120,6 @@ def modify_save_pretrained(model: PreTrainedModel):
             save_directory: str,
             quantization_format: str | None = None,
             save_compressed: bool = True,
-            _async_writer=None,
             **kwargs,
         ):
             """
@@ -138,132 +137,146 @@ def modify_save_pretrained(model: PreTrainedModel):
             """
 
             save_dir = save_directory
-            # Data-free execution leaves the writer unused, including when it is
-            # the final pass of an independent pipeline. Save those models normally.
-            streaming_save = getattr(_async_writer, "checkpoint_ready", False)
-            kwargs.setdefault("max_shard_size", "20GB")
+            checkpoint = getattr(model, "_llmcompressor_checkpoint", None)
+            streaming_save = checkpoint is not None
+            with checkpoint.saving(save_dir) if streaming_save else nullcontext():
+                kwargs.setdefault("max_shard_size", "20GB")
 
-            source_mtp = None
-            if has_mtp_in_checkpoint(model) and not hasattr(model, "mtp"):
-                source_mtp = validate_mtp_copy_source(model)
+                source_mtp = None
+                if has_mtp_in_checkpoint(model) and not hasattr(model, "mtp"):
+                    source_mtp = validate_mtp_copy_source(model)
 
-            # without this, quantization format will be inferred from the model
-            if not save_compressed and quantization_format is None:
-                quantization_format = CompressionFormat.dense.value
+                # without this, quantization format will be inferred from the model
+                if not save_compressed and quantization_format is None:
+                    quantization_format = CompressionFormat.dense.value
 
-            # Use `ModelCompressor` to construct a quantization config
-            compressor = ModelCompressor.from_pretrained_model(
-                model, quantization_format=quantization_format
-            )
-            # Add expert sparsity to quantization config
-            if hasattr(model, "_moe_sparsity_config"):
-                compressor.quantization_config = _apply_expert_sparsity(
-                    model, compressor.quantization_config
+                # Use `ModelCompressor` to construct a quantization config
+                compressor = ModelCompressor.from_pretrained_model(
+                    model, quantization_format=quantization_format
                 )
+                # Add expert sparsity to quantization config
+                if hasattr(model, "_moe_sparsity_config"):
+                    compressor.quantization_config = _apply_expert_sparsity(
+                        model, compressor.quantization_config
+                    )
 
-            # TODO: remove use of `ModelCompressor` and instead rely on
-            # modifiers and pipelines to perform layerwise compression
-            if save_compressed and not streaming_save:
-                compressor.compress_model(model, skip_compressed=True)
+                # TODO: remove use of `ModelCompressor` and instead rely on
+                # modifiers and pipelines to perform layerwise compression
+                if save_compressed and not streaming_save:
+                    compressor.compress_model(model, skip_compressed=True)
 
-            # Re-tie before ordinary save conversion so Transformers can write a
-            # shared table once. Streaming shards were already emitted as each
-            # subgraph was offloaded, so this only restores in-memory references
-            # and the model's tied-embedding config in that path.
-            _retie_embeddings(model)
+                # Re-tie before ordinary save conversion so Transformers can write a
+                # shared table once. Streaming shards were already emitted as each
+                # subgraph was offloaded, so this only restores in-memory references
+                # and the model's tied-embedding config in that path.
+                _retie_embeddings(model)
 
-            # Normal saving lets Transformers read CT offload files and rewrite
-            # them into model shards. Streaming saving already wrote those tensors
-            # into final shards as the subgraphs were offloaded.
-            if not streaming_save:
-                to_accelerate(model)
+                # Normal saving lets Transformers read CT offload files and rewrite
+                # them into model shards. Streaming saving already wrote those tensors
+                # into final shards as the subgraphs were offloaded.
+                if not streaming_save:
+                    # Accelerate's checkpoint map excludes non-persistent buffers.
+                    # Keep disk-backed buffers real across the conversion so a
+                    # later return to CT does not lose their backing data.
+                    nonpersistent_buffers = [
+                        (module, name, getattr(module, name))
+                        for module in model.modules()
+                        if isinstance(module._buffers, OffloadCache)
+                        and str(module._buffers.offload_device) == "disk"
+                        for name in module._non_persistent_buffers_set
+                    ]
+                    to_accelerate(model)
+                    for module, name, tensor in nonpersistent_buffers:
+                        module._buffers[name] = tensor
 
-            with suspend_distributed_timeout():
-                if is_source_process():
-                    if not streaming_save:
-                        # save the complete model, including loaded MTP layers
-                        original_save_fn.__get__(model, model_class)(save_dir, **kwargs)
-                    else:
-                        if not save_compressed:
-                            raise ValueError(
-                                "Streaming checkpoint saving requires "
-                                "save_compressed=True"
-                            )
-                        if kwargs.get("push_to_hub"):
-                            raise ValueError(
-                                "Streaming checkpoint saving does not support "
-                                "push_to_hub"
-                            )
-                        if kwargs.get("state_dict") is not None:
-                            raise ValueError(
-                                "Streaming checkpoint saving does not accept "
-                                "state_dict"
-                            )
-                        if kwargs.get("variant") is not None:
-                            raise ValueError(
-                                "Streaming checkpoint saving does not support "
-                                "variant"
-                            )
-                        if kwargs.get("save_original_format") is True:
-                            raise ValueError(
-                                "Streaming checkpoint saving writes the model's "
-                                "current state-dict format and does not support "
-                                "save_original_format=True"
-                            )
-
-                        # Let Transformers save config, generation config, remote
-                        # model code, and adapter metadata in an isolated directory.
-                        # A supplied empty state dict prevents it from reading the
-                        # disk offload cache and writing model tensors a second time.
-                        with tempfile.TemporaryDirectory(
-                            prefix=".streaming-save-", dir=save_dir
-                        ) as metadata_dir:
-                            metadata_kwargs = kwargs.copy()
-                            metadata_kwargs["state_dict"] = {}
-                            metadata_kwargs["save_original_format"] = False
+                with suspend_distributed_timeout():
+                    if is_source_process():
+                        if not streaming_save:
+                            # save the complete model, including loaded MTP layers
                             original_save_fn.__get__(model, model_class)(
-                                metadata_dir, **metadata_kwargs
+                                save_dir, **kwargs
                             )
-                            for metadata_path in os.scandir(metadata_dir):
-                                if not metadata_path.is_file():
-                                    continue
-                                filename = metadata_path.name
-                                if filename.endswith(
-                                    (".safetensors", ".bin", ".pt", ".index.json")
-                                ):
-                                    continue
-                                shutil.copy2(
-                                    metadata_path.path,
-                                    os.path.join(save_dir, filename),
+                        else:
+                            if not save_compressed:
+                                raise ValueError(
+                                    "Streaming checkpoint saving requires "
+                                    "save_compressed=True"
+                                )
+                            if kwargs.get("push_to_hub"):
+                                raise ValueError(
+                                    "Streaming checkpoint saving does not support "
+                                    "push_to_hub"
+                                )
+                            if kwargs.get("state_dict") is not None:
+                                raise ValueError(
+                                    "Streaming checkpoint saving does not accept "
+                                    "state_dict"
+                                )
+                            if kwargs.get("variant") is not None:
+                                raise ValueError(
+                                    "Streaming checkpoint saving does not support "
+                                    "variant"
+                                )
+                            if kwargs.get("save_original_format") is True:
+                                raise ValueError(
+                                    "Streaming checkpoint saving writes the model's "
+                                    "current state-dict format and does not support "
+                                    "save_original_format=True"
                                 )
 
-                    # resave the config with original structure for vLLM
-                    resave_config(model.config, save_dir)
+                            # Let Transformers save config, generation config, remote
+                            # model code, and adapter metadata in an isolated directory.
+                            # A supplied empty state dict prevents it from reading the
+                            # offload cache and serializing model tensors again.
+                            with tempfile.TemporaryDirectory(
+                                prefix=".streaming-save-", dir=save_dir
+                            ) as metadata_dir:
+                                metadata_kwargs = kwargs.copy()
+                                metadata_kwargs["state_dict"] = {}
+                                metadata_kwargs["save_original_format"] = False
+                                original_save_fn.__get__(model, model_class)(
+                                    metadata_dir, **metadata_kwargs
+                                )
+                                for metadata_path in os.scandir(metadata_dir):
+                                    if not metadata_path.is_file():
+                                        continue
+                                    filename = metadata_path.name
+                                    if filename.endswith(
+                                        (".safetensors", ".bin", ".pt", ".index.json")
+                                    ):
+                                        continue
+                                    shutil.copy2(
+                                        metadata_path.path,
+                                        os.path.join(save_dir, filename),
+                                    )
 
-                    # update config to reflect quantization
-                    compressor.update_config(save_dir)
+                        # resave the config with original structure for vLLM
+                        resave_config(model.config, save_dir)
 
-                    # update existing recipe
-                    update_and_save_recipe(model.name_or_path, save_dir)
+                        # update config to reflect quantization
+                        compressor.update_config(save_dir)
 
-                    # copy python files from cache dir to save_path if any
-                    copy_python_files_from_model_cache(model, save_dir)
+                        # update existing recipe
+                        update_and_save_recipe(model.name_or_path, save_dir)
 
-                    if streaming_save:
-                        # Publish the backbone index before optional MTP copying,
-                        # whose helper adds its separate shard to the index.
-                        _async_writer.publish()
+                        # copy python files from cache dir to save_path if any
+                        copy_python_files_from_model_cache(model, save_dir)
 
-                    if source_mtp is not None:
-                        logger.info(
-                            "Use load_context(load_mtp=True) to quantize MTP "
-                            "when supported by Transformers."
-                        )
-                        save_mtp_tensors(model, save_dir, source_mtp=source_mtp)
+                        if streaming_save:
+                            # Publish the backbone index before optional MTP copying,
+                            # whose helper adds its separate shard to the index.
+                            checkpoint.publish()
 
-            # convert back from accelerate to restore model to original form
-            if not streaming_save:
-                from_accelerate(model)
+                        if source_mtp is not None:
+                            logger.info(
+                                "Use load_context(load_mtp=True) to quantize MTP "
+                                "when supported by Transformers."
+                            )
+                            save_mtp_tensors(model, save_dir, source_mtp=source_mtp)
+
+                # convert back from accelerate to restore model to original form
+                if not streaming_save:
+                    from_accelerate(model)
 
         save_pretrained_wrapper._overridden = True
         return save_pretrained_wrapper

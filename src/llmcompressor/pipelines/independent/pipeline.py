@@ -11,7 +11,6 @@ from llmcompressor.pipelines.registry import CalibrationPipeline
 
 if TYPE_CHECKING:
     from llmcompressor.args.dataset_arguments import DatasetArguments
-    from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
     from llmcompressor.pipelines.sequential.restructure import RestructureHandler
 
 __all__ = ["IndependentPipeline"]
@@ -25,7 +24,11 @@ class IndependentPipeline(CalibrationPipeline):
         dataloader: DataLoader,
         dataset_args: "DatasetArguments",
         restructure_handler: "RestructureHandler",
-        async_writer: "AsyncWriter | None" = None,
+        *,
+        streaming_save: bool = False,
+        output_dir: str | None = None,
+        stage: str | None = None,
+        save_compressed: bool = True,
     ):
         """
         Data pipeline where each modifier is assigned its own calibration epoch and data
@@ -35,8 +38,10 @@ class IndependentPipeline(CalibrationPipeline):
         :param dataloader: loads data for calibration
         :param dataset_args: dataset arguments relevant to pipelines
         :param restructure_handler: handler prepared before modifier initialization
-        :param async_writer: shared writer; only the final modifier pass may emit
-            checkpoint tensors
+        :param streaming_save: enable checkpoint writes only for the final modifier
+        :param output_dir: base checkpoint directory
+        :param stage: optional recipe-stage subdirectory
+        :param save_compressed: whether the saved checkpoint is compressed
         """
         _logger = logger.patch(lambda r: r.update(function="IndependentPipeline"))
 
@@ -54,9 +59,6 @@ class IndependentPipeline(CalibrationPipeline):
                 # Later modifiers need real weights; initialized quantization
                 # schemes must not cause an earlier transform to pack them.
                 with (
-                    async_writer.offload_only()
-                    if intermediate and async_writer is not None
-                    else nullcontext(),
                     patch_attr(dataset_args, "layerwise_compression", False)
                     if intermediate
                     else nullcontext(),
@@ -66,7 +68,10 @@ class IndependentPipeline(CalibrationPipeline):
                         dataloader,
                         dataset_args,
                         restructure_handler,
-                        async_writer=async_writer,
+                        streaming_save=streaming_save and not intermediate,
+                        output_dir=output_dir,
+                        stage=stage,
+                        save_compressed=save_compressed,
                     )
 
                 # restore modifiers on exit so model can be compressed based on recipe

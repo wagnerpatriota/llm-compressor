@@ -16,15 +16,19 @@ from compressed_tensors.offload.cache.disk_utils import _evict
 from compressed_tensors.offload.cache.dist_disk import DistributedDiskCache
 from compressed_tensors.offload.utils import send_tensors
 
-from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
+from llmcompressor.pipelines.sequential.async_writer import (
+    AsyncWriter,
+    StreamingCheckpoint,
+)
 
 
 def detach_async_writer(model, writer):
-    """Return ordinary disk caches to synchronous writes after the run closes."""
+    """Detach the worker; completed checkpoint tensors become read-only."""
     for module in model.modules():
         for cache in (module._parameters, module._buffers):
             if getattr(cache, "async_writer", None) is writer:
                 cache.async_writer = None
+                cache.checkpoint = writer.checkpoint
 
 
 class AsyncDiskCache(DiskCache):
@@ -34,6 +38,7 @@ class AsyncDiskCache(DiskCache):
         super().__init__(*args, **kwargs)
         self.offload_dir.mkdir(parents=True, exist_ok=True)
         self.async_writer: AsyncWriter | None = async_writer
+        self.checkpoint: StreamingCheckpoint | None = None
         self.module_name = module_name
         self.nonpersistent_names: set[str] = set()
         self._local_name: str | None = None
@@ -49,6 +54,14 @@ class AsyncDiskCache(DiskCache):
         return cache
 
     def __setitem__(self, name, tensor):
+        if (
+            self.checkpoint is not None
+            and not self.onloading_disabled
+            and name not in self.nonpersistent_names
+        ):
+            raise RuntimeError(
+                "Streaming checkpoint tensors are read-only after calibration"
+            )
         self._local_name = name
         try:
             super().__setitem__(name, tensor)
@@ -91,6 +104,14 @@ class AsyncDiskCache(DiskCache):
         return super().onload(offloaded)
 
     def __delitem__(self, key):
+        if (
+            self.checkpoint is not None
+            and not self.onloading_disabled
+            and key not in self.nonpersistent_names
+        ):
+            raise RuntimeError(
+                "Streaming checkpoint tensors are read-only after calibration"
+            )
         if not self.onloading_disabled:
             self._wait(self.offloaded_values[key])
         super().__delitem__(key)
@@ -99,6 +120,10 @@ class AsyncDiskCache(DiskCache):
         self._wait(offloaded)
         info = self.index[offloaded]
         path = info["safetensors_file"]
+        if self.checkpoint is not None and self.checkpoint.owns_path(path):
+            raise RuntimeError(
+                "Streaming checkpoint tensors are read-only after calibration"
+            )
         writer = self.async_writer
         if writer is not None and writer.is_checkpoint_path(path):
             _evict(path)
