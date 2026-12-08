@@ -14,7 +14,6 @@ from llmcompressor.core import LifecycleCallbacks, active_session
 from llmcompressor.modifiers.utils.hooks import HooksMixin
 from llmcompressor.pipelines.cache import IntermediatesCache
 from llmcompressor.pipelines.registry import CalibrationPipeline
-from llmcompressor.pipelines.sequential.async_cache import detach_async_writer
 from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
 from llmcompressor.pipelines.sequential.error_logging import (
     compute_subgraph_sqnr,
@@ -120,27 +119,7 @@ class SequentialPipeline(CalibrationPipeline):
                     "streaming_save does not support PEFT adapter checkpoints"
                 )
 
-        with AsyncWriter(
-            output_dir=output_dir, stage=stage, streaming_save=streaming_save
-        ) as async_writer:
-            model.__dict__.pop("_llmcompressor_checkpoint", None)
-            try:
-                SequentialPipeline._run(
-                    model, dataloader, dataset_args, restructure_handler, async_writer
-                )
-                if streaming_save:
-                    async_writer.finish_checkpoint().attach(model)
-            finally:
-                detach_async_writer(model, async_writer)
-
-    @staticmethod
-    def _run(
-        model: torch.nn.Module,
-        dataloader: DataLoader,
-        dataset_args: "DatasetArguments",
-        restructure_handler: RestructureHandler,
-        async_writer: AsyncWriter,
-    ):
+        model.__dict__.pop("_llmcompressor_checkpoint", None)
         _logger = logger.patch(lambda r: r.update(function="SequentialPipeline"))
         session = active_session()
 
@@ -193,6 +172,11 @@ class SequentialPipeline(CalibrationPipeline):
         num_subgraphs = len(subgraphs)
 
         with contextlib.ExitStack() as stack:
+            async_writer = stack.enter_context(
+                AsyncWriter(
+                    output_dir=output_dir, stage=stage, streaming_save=streaming_save
+                )
+            )
             stack.enter_context(calibration_forward_context(model))
             stack.enter_context(DisableQuantization(model))
             # prepare intermediates cache
@@ -400,3 +384,5 @@ class SequentialPipeline(CalibrationPipeline):
             LifecycleCallbacks.calibration_end()
             flush_async_writer(async_writer, distributed_writeback_group)
             validate_streaming_checkpoint(model, async_writer)
+            if streaming_save:
+                model._llmcompressor_checkpoint = async_writer.finish_checkpoint()

@@ -388,7 +388,8 @@ def test_pipeline_failure_stops_its_writer(
     )
     for module in run.model.modules():
         for cache in (module._parameters, module._buffers):
-            assert getattr(cache, "async_writer", None) is None
+            if writer := getattr(cache, "async_writer", None):
+                assert writer.closed
 
 
 def test_streaming_save_rejects_other_destination_without_losing_shards(

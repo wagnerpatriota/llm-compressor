@@ -14,7 +14,6 @@ import tempfile
 import threading
 import time
 import uuid
-import weakref
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,19 +64,6 @@ class StreamingCheckpoint:
     INDEX_NAME = "model.safetensors.index.json"
     SHARD_PREFIX = "model-streaming-"
     MODEL_ATTRIBUTE = "_llmcompressor_checkpoint"
-
-    def owns_path(self, path: str | os.PathLike) -> bool:
-        candidate = Path(path)
-        return (
-            candidate.parent.resolve() == self.output_dir
-            and candidate.name.startswith(self.SHARD_PREFIX)
-        )
-
-    def attach(self, model: torch.nn.Module) -> None:
-        setattr(model, self.MODEL_ATTRIBUTE, self)
-        # Keep incomplete shards readable while the model owns their handles,
-        # and remove them if the model is discarded without a successful save.
-        weakref.finalize(model, self.abort)
 
     @contextlib.contextmanager
     def saving(self, output_dir: str | os.PathLike):
@@ -377,6 +363,11 @@ class AsyncWriter:
     def is_batch_active(self) -> bool:
         with self._condition:
             return self._active_batch is not None
+
+    @property
+    def closed(self) -> bool:
+        """Whether shutdown has drained the queue and stopped the worker."""
+        return self._closed and not self._thread.is_alive()
 
     def write_tensor(
         self,

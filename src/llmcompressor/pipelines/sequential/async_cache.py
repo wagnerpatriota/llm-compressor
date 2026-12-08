@@ -16,19 +16,7 @@ from compressed_tensors.offload.cache.disk_utils import _evict
 from compressed_tensors.offload.cache.dist_disk import DistributedDiskCache
 from compressed_tensors.offload.utils import send_tensors
 
-from llmcompressor.pipelines.sequential.async_writer import (
-    AsyncWriter,
-    StreamingCheckpoint,
-)
-
-
-def detach_async_writer(model, writer):
-    """Detach the worker; completed checkpoint tensors become read-only."""
-    for module in model.modules():
-        for cache in (module._parameters, module._buffers):
-            if getattr(cache, "async_writer", None) is writer:
-                cache.async_writer = None
-                cache.checkpoint = writer.checkpoint
+from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
 
 
 class AsyncDiskCache(DiskCache):
@@ -37,8 +25,7 @@ class AsyncDiskCache(DiskCache):
     def __init__(self, *args, async_writer: AsyncWriter, module_name: str, **kwargs):
         super().__init__(*args, **kwargs)
         self.offload_dir.mkdir(parents=True, exist_ok=True)
-        self.async_writer: AsyncWriter | None = async_writer
-        self.checkpoint: StreamingCheckpoint | None = None
+        self.async_writer = async_writer
         self.module_name = module_name
         self.nonpersistent_names: set[str] = set()
         self._local_name: str | None = None
@@ -53,15 +40,15 @@ class AsyncDiskCache(DiskCache):
         cache._local_name = None
         return cache
 
-    def __setitem__(self, name, tensor):
-        if (
-            self.checkpoint is not None
-            and not self.onloading_disabled
-            and name not in self.nonpersistent_names
-        ):
+    def _check_writable(self, persistent: bool):
+        if persistent and self.async_writer.streaming_save and self.async_writer.closed:
             raise RuntimeError(
                 "Streaming checkpoint tensors are read-only after calibration"
             )
+
+    def __setitem__(self, name, tensor):
+        if not self.onloading_disabled:
+            self._check_writable(name not in self.nonpersistent_names)
         self._local_name = name
         try:
             super().__setitem__(name, tensor)
@@ -69,7 +56,7 @@ class AsyncDiskCache(DiskCache):
             self._local_name = None
 
     def offload(self, tensor, offloaded=None):
-        if tensor is None or tensor.is_meta or self.async_writer is None:
+        if tensor is None or tensor.is_meta or self.async_writer.closed:
             return super().offload(tensor, offloaded)
         if offloaded is None:
             offloaded = send_tensors(tensor, device="meta")
@@ -91,7 +78,7 @@ class AsyncDiskCache(DiskCache):
         return offloaded
 
     def _wait(self, offloaded):
-        if offloaded is not None and self.async_writer is not None:
+        if offloaded is not None and not self.async_writer.closed:
             self.async_writer.wait(self.index[offloaded]["safetensors_file"])
 
     def stage(self, offloaded, pin_memory=False):
@@ -104,15 +91,8 @@ class AsyncDiskCache(DiskCache):
         return super().onload(offloaded)
 
     def __delitem__(self, key):
-        if (
-            self.checkpoint is not None
-            and not self.onloading_disabled
-            and key not in self.nonpersistent_names
-        ):
-            raise RuntimeError(
-                "Streaming checkpoint tensors are read-only after calibration"
-            )
         if not self.onloading_disabled:
+            self._check_writable(key not in self.nonpersistent_names)
             self._wait(self.offloaded_values[key])
         super().__delitem__(key)
 
@@ -120,12 +100,10 @@ class AsyncDiskCache(DiskCache):
         self._wait(offloaded)
         info = self.index[offloaded]
         path = info["safetensors_file"]
-        if self.checkpoint is not None and self.checkpoint.owns_path(path):
-            raise RuntimeError(
-                "Streaming checkpoint tensors are read-only after calibration"
-            )
         writer = self.async_writer
-        if writer is not None and writer.is_checkpoint_path(path):
+        checkpoint_path = writer.is_checkpoint_path(path)
+        self._check_writable(checkpoint_path)
+        if checkpoint_path:
             _evict(path)
             writer.update_tensor(
                 path,
@@ -148,6 +126,12 @@ class AsyncDistributedDiskCache(DistributedDiskCache, AsyncDiskCache):
         # CT accepts an indexed meta tensor without writing it again, then builds
         # the metadata used by its existing distributed broadcast implementation.
         return super().offload_local(offloaded)
+
+    def __delitem__(self, key):
+        # CT's non-source deletion skips DiskCache overrides.
+        if not self.onloading_disabled:
+            self._check_writable(key not in self.nonpersistent_names)
+        super().__delitem__(key)
 
 
 def offload_module(module, *, async_writer=None, module_name="", **kwargs):

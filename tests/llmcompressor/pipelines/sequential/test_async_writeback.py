@@ -123,7 +123,7 @@ def test_restructured_checkpoint_matches_calibrated_model(
 
 
 @pytest.mark.parametrize("fail_save", [False, True])
-def test_regular_writer_closes_before_save_and_detaches_on_exit(
+def test_regular_caches_retain_closed_writer_after_pipeline(
     tmp_path, monkeypatch, fail_save, async_writers
 ):
     config = LlamaConfig(
@@ -180,7 +180,14 @@ def test_regular_writer_closes_before_save_and_detaches_on_exit(
         run()
     assert observed == async_writers
     assert not async_writers[0]._thread.is_alive()
-    for module in model.modules():
-        for cache in (module._parameters, module._buffers):
-            assert getattr(cache, "async_writer", None) is None
+    cached_writers = [
+        cache.async_writer
+        for module in model.modules()
+        for cache in (module._parameters, module._buffers)
+        if hasattr(cache, "async_writer")
+    ]
+    assert cached_writers
+    assert all(
+        writer is async_writers[0] and writer.closed for writer in cached_writers
+    )
     assert all(not tensor.is_meta for tensor in model.state_dict().values())

@@ -3,7 +3,7 @@
 
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 import pytest
@@ -98,8 +98,6 @@ def test_streamed_update_preserves_shard_neighbors_and_nonpersistent_buffers(tmp
 
 
 def test_completed_checkpoint_stops_worker_and_rejects_tensor_updates(tmp_path):
-    from llmcompressor.pipelines.sequential.async_cache import detach_async_writer
-
     model = torch.nn.Linear(4, 4)
     model.register_buffer("scratch", torch.zeros(4), persistent=False)
     writer = AsyncWriter(
@@ -116,10 +114,10 @@ def test_completed_checkpoint_stops_worker_and_rejects_tensor_updates(tmp_path):
                 offload_dir=tmp_path / "offload",
             )
         checkpoint = writer.finish_checkpoint()
-        detach_async_writer(model, writer)
         assert not writer._thread.is_alive()
         assert checkpoint.output_dir == (tmp_path / "checkpoint/quant_stage").resolve()
-        assert model._parameters.async_writer is None
+        assert model._parameters.async_writer is writer
+        assert writer.closed
         expected = model.weight.clone()
         with pytest.raises(RuntimeError, match="read-only after calibration"):
             update_offload_parameter(model, "weight", torch.ones(4, 4))
@@ -131,6 +129,83 @@ def test_completed_checkpoint_stops_worker_and_rejects_tensor_updates(tmp_path):
         checkpoint.publish()
         assert (checkpoint.output_dir / checkpoint.INDEX_NAME).is_file()
     finally:
+        writer.abort()
+
+
+def test_regular_cache_uses_synchronous_writes_after_writer_closes(
+    tmp_path, monkeypatch
+):
+    model = torch.nn.Linear(4, 4)
+    with AsyncWriter() as writer:
+        offload_module(
+            model,
+            async_writer=writer,
+            onload_device="cpu",
+            offload_device="disk",
+            offload_dir=tmp_path,
+        )
+    assert writer.closed
+
+    def fail(*args, **kwargs):
+        raise AssertionError("Closed writer must not receive file writes")
+
+    monkeypatch.setattr(writer, "write_tensor", fail)
+    model.register_parameter("packed", torch.nn.Parameter(torch.ones(2, 2)))
+    model.weight = torch.nn.Parameter(torch.full((2, 4), 3.0))
+    update_offload_parameter(model, "bias", torch.ones(4))
+    torch.testing.assert_close(model.packed, torch.ones(2, 2))
+    torch.testing.assert_close(model.weight, torch.full((2, 4), 3.0))
+    torch.testing.assert_close(model.bias, torch.ones(4))
+    del model._parameters["packed"]
+    assert "packed" not in model._parameters
+
+
+def test_cache_waits_for_pending_write_during_writer_shutdown(tmp_path, monkeypatch):
+    release, closing, reading = threading.Event(), threading.Event(), threading.Event()
+    write = AsyncWriter._write_atomically
+
+    def delayed_write(*args):
+        assert release.wait(timeout=10)
+        write(*args)
+
+    monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(delayed_write))
+    writer = AsyncWriter()
+    join = writer._queue.join
+
+    def wait_for_queue():
+        closing.set()
+        join()
+
+    monkeypatch.setattr(writer._queue, "join", wait_for_queue)
+    try:
+        cache = AsyncDiskCache.from_mapping(
+            {"weight": torch.arange(4.0)},
+            async_writer=writer,
+            module_name="layer",
+            onload_device="cpu",
+            offload_dir=tmp_path,
+        )
+
+        def read_weight():
+            reading.set()
+            return cache["weight"]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            close = executor.submit(writer.close)
+            try:
+                assert closing.wait(timeout=5)
+                assert not writer.closed
+                read = executor.submit(read_weight)
+                assert reading.wait(timeout=5)
+                with pytest.raises(TimeoutError):
+                    read.result(timeout=0.1)
+            finally:
+                release.set()
+            close.result(timeout=5)
+            torch.testing.assert_close(read.result(timeout=5), torch.arange(4.0))
+        assert writer.closed
+    finally:
+        release.set()
         writer.abort()
 
 
@@ -229,6 +304,14 @@ def test_distributed_cache_writer(tmp_path, monkeypatch, streaming_save, fail_wr
             if streaming_save:
                 writer.validate_coverage({"layer.weight", "layer.bias"})
                 writer.publish()
+                with pytest.raises(RuntimeError, match="read-only after calibration"):
+                    update_offload_parameter(model, "weight", torch.ones_like(weight))
+                with pytest.raises(RuntimeError, match="read-only after calibration"):
+                    del model._parameters["weight"]
+            else:
+                writer.close()
+                model.register_parameter("packed", torch.nn.Parameter(torch.ones(2, 2)))
+                torch.testing.assert_close(model.packed, torch.ones(2, 2))
     finally:
         writer.abort()
         dist.destroy_process_group(group)
