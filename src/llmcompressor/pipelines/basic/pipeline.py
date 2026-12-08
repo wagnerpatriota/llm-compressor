@@ -1,4 +1,5 @@
 from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import torch
 from torch.utils.data.dataloader import DataLoader
@@ -7,6 +8,9 @@ from llmcompressor.args.dataset_arguments import DatasetArguments
 from llmcompressor.pipelines.registry import CalibrationPipeline
 from llmcompressor.pipelines.sequential import SequentialPipeline
 from llmcompressor.pipelines.sequential.restructure import RestructureHandler
+
+if TYPE_CHECKING:
+    from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
 
 __all__ = ["BasicPipeline", "run_calibration"]
 
@@ -19,6 +23,7 @@ class BasicPipeline(CalibrationPipeline):
         dataloader: DataLoader,
         dataset_args: DatasetArguments | None,
         restructure_handler: RestructureHandler,
+        async_writer: "AsyncWriter | None" = None,
     ):
         """
         Run a basic data pipeline.
@@ -30,6 +35,7 @@ class BasicPipeline(CalibrationPipeline):
         :param dataloader: loads data for calibration
         :param dataset_args: dataset arguments relevant to pipelines
         :param restructure_handler: handler prepared before modifier initialization
+        :param async_writer: shared writer owned by the enclosing run
         """
         dataset_args = replace(
             dataset_args if dataset_args is not None else DatasetArguments(),
@@ -38,13 +44,20 @@ class BasicPipeline(CalibrationPipeline):
             propagate_error=False,
             log_sequential_error=False,
         )
-        SequentialPipeline()(model, dataloader, dataset_args, restructure_handler)
+        SequentialPipeline()(
+            model,
+            dataloader,
+            dataset_args,
+            restructure_handler,
+            async_writer=async_writer,
+        )
 
 
 def run_calibration(
     model: torch.nn.Module,
     dataloader: DataLoader,
     restructure_handler: RestructureHandler,
+    async_writer: "AsyncWriter | None" = None,
 ):
     pipeline = BasicPipeline()
-    pipeline(model, dataloader, None, restructure_handler)
+    pipeline(model, dataloader, None, restructure_handler, async_writer=async_writer)

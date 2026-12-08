@@ -14,6 +14,7 @@ from llmcompressor.utils.dev import get_main_device
 
 if TYPE_CHECKING:
     from llmcompressor.args.dataset_arguments import DatasetArguments
+    from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
     from llmcompressor.pipelines.sequential.restructure import RestructureHandler
 
 __all__ = ["DataFreePipeline"]
@@ -27,6 +28,7 @@ class DataFreePipeline(CalibrationPipeline):
         dataloader: Optional[DataLoader],
         dataset_args: "DatasetArguments",
         restructure_handler: "RestructureHandler",
+        async_writer: "AsyncWriter | None" = None,
     ):
         """
         A pipeline for data-free calibration
@@ -35,6 +37,8 @@ class DataFreePipeline(CalibrationPipeline):
         :param dataloader: loads data for calibration
         :param dataset_args: dataset arguments relevant to pipelines
         :param restructure_handler: handler prepared before modifier initialization
+        :param async_writer: accepted for pipeline composition; data-free offloads
+            keep their existing synchronous behavior
         """
         # some ops are still performed on the model by modifiers
         # we want those ops to occur on the GPU

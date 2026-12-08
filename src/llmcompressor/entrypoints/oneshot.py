@@ -233,10 +233,6 @@ class Oneshot:
         if model_args.streaming_save:
             if output_dir is None:
                 raise ValueError("streaming_save requires output_dir")
-            if not dataset_args.layerwise_compression:
-                raise ValueError("streaming_save requires layerwise_compression=True")
-            if not dataset_args.pipeline == "sequential":
-                raise ValueError("streaming_save requires pipeline=sequential")
             if not model_args.save_compressed:
                 raise ValueError("streaming_save requires save_compressed=True")
 
@@ -301,7 +297,7 @@ class Oneshot:
                 self.async_writer.abort()
             raise
         finally:
-            if self.async_writer is not None and not self.async_writer.streaming_save:
+            if self.async_writer is not None and not self.async_writer.checkpoint_ready:
                 detach_async_writer(self.model, self.async_writer)
 
     def _remove_log_handler(self):
@@ -334,7 +330,6 @@ class Oneshot:
 
         session = active_session()
         session.reset()
-        session.state.async_writer = None
 
         # disable any hf hub kernels applied at load time (the
         # transformers>=5.25.0 default) before the model is touched by
@@ -399,23 +394,17 @@ class Oneshot:
                 session.lifecycle.recipe.modifiers, user=user_pipeline
             )
 
-            is_sequential = pipeline.__class__.__name__ == "SequentialPipeline"
-            if self.model_args.streaming_save and not is_sequential:
-                raise ValueError(
-                    "streaming_save requires the sequential calibration pipeline"
-                )
-            if is_sequential:
-                self.async_writer = AsyncWriter(
-                    output_dir=self.output_dir,
-                    streaming_save=self.model_args.streaming_save,
-                )
-                session.state.async_writer = self.async_writer
+            self.async_writer = AsyncWriter(
+                output_dir=self.output_dir,
+                streaming_save=self.model_args.streaming_save,
+            )
 
             pipeline(
                 self.model,
                 calibration_dataloader,
                 session.state.dataset_args,
                 restructure_handler=restructure_handler,
+                async_writer=self.async_writer,
             )
 
         session.finalize()

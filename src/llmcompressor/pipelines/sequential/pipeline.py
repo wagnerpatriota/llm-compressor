@@ -76,6 +76,7 @@ class SequentialPipeline(CalibrationPipeline):
         dataloader: DataLoader,
         dataset_args: "DatasetArguments",
         restructure_handler: RestructureHandler,
+        async_writer: AsyncWriter | None = None,
     ):
         """
         Run a sequential data pipeline according to the following steps:
@@ -100,11 +101,17 @@ class SequentialPipeline(CalibrationPipeline):
         :param dataloader: loads data for calibration
         :param dataset_args: dataset arguments relevant to pipelines
         :param restructure_handler: handler prepared before modifier initialization
+        :param async_writer: shared writer owned by the enclosing run
         """
         _logger = logger.patch(lambda r: r.update(function="SequentialPipeline"))
 
         session = active_session()
-        async_writer = getattr(session.state, "async_writer", None)
+        if (
+            async_writer is not None
+            and async_writer.checkpoint_writes_enabled
+            and not dataset_args.layerwise_compression
+        ):
+            raise ValueError("streaming_save requires layerwise_compression=True")
 
         # prepare model for sequential onloading
         onload_device = get_main_device()

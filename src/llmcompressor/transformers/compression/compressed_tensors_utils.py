@@ -138,7 +138,9 @@ def modify_save_pretrained(model: PreTrainedModel):
             """
 
             save_dir = save_directory
-            streaming_save = getattr(_async_writer, "streaming_save", False)
+            # Data-free execution leaves the writer unused, including when it is
+            # the final pass of an independent pipeline. Save those models normally.
+            streaming_save = getattr(_async_writer, "checkpoint_ready", False)
             kwargs.setdefault("max_shard_size", "20GB")
 
             source_mtp = None

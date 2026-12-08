@@ -76,8 +76,9 @@ class ModelArguments:
         metadata={
             "help": (
                 "Write compressed sequential subgraphs directly to model checkpoint "
-                "shards during offload. Requires output_dir, the sequential pipeline, "
-                "layerwise_compression=True, and save_compressed=True."
+                "shards during offload. Requires output_dir and save_compressed=True; "
+                "sequential checkpoint writes also require layerwise_compression=True. "
+                "Data-free execution uses the normal save path."
             )
         },
     )

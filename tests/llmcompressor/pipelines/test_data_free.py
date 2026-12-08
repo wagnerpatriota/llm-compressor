@@ -15,8 +15,11 @@ from llmcompressor.utils.dev import get_main_device
 
 
 @pytest.mark.parametrize("offload_device", ["cpu", "disk"])
+@pytest.mark.parametrize(
+    "async_writer", [None, pytest.param(object(), id="unused-writer")]
+)
 def test_datafree_materializes_before_calibration_start(
-    monkeypatch, tmp_path, offload_device
+    monkeypatch, tmp_path, offload_device, async_writer
 ):
     model = torch.nn.Sequential(torch.nn.Linear(4, 4))
     expected = model[0].weight.detach().clone()
@@ -50,7 +53,9 @@ def test_datafree_materializes_before_calibration_start(
     with create_session() as session:
         session.initialize(model=model, recipe=recipe, start=-1)
         assert model[0].weight.is_meta
-        DataFreePipeline()(model, None, DatasetArguments(), handler)
+        DataFreePipeline()(
+            model, None, DatasetArguments(), handler, async_writer=async_writer
+        )
         session.finalize()
 
     assert calls == ["calibration_start"]

@@ -72,7 +72,7 @@ def flush_async_writer(
     distributed_group,
 ) -> None:
     """Drain queued writes and propagate any distributed write failures."""
-    if not async_writer.streaming_save:
+    if not async_writer.checkpoint_writes_enabled:
         if distributed_group is None:
             async_writer.flush()
         else:
@@ -104,7 +104,7 @@ def validate_streaming_checkpoint(
     async_writer: AsyncWriter,
 ) -> None:
     """Check streamed tensor coverage and report failures to every rank."""
-    if not async_writer.streaming_save:
+    if not async_writer.checkpoint_writes_enabled:
         return
 
     writer_error = None
@@ -121,6 +121,7 @@ def validate_streaming_checkpoint(
         writer_error = payload[0]
     if writer_error is not None:
         raise RuntimeError(f"Streaming checkpoint preparation failed: {writer_error}")
+    async_writer.checkpoint_ready = True
 
 
 # Node.meta key listing modules which ran while HFTracer executed a node on meta

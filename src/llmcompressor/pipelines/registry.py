@@ -10,6 +10,7 @@ from llmcompressor.modifiers import Modifier
 
 if TYPE_CHECKING:
     from llmcompressor.args.dataset_arguments import DatasetArguments
+    from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
     from llmcompressor.pipelines.sequential.restructure import RestructureHandler
 
 __all__ = ["CalibrationPipeline"]
@@ -23,6 +24,7 @@ class CalibrationPipeline(ABC, RegistryMixin):
         dataloader: DataLoader,
         dataset_args: "DatasetArguments",
         restructure_handler: "RestructureHandler",
+        async_writer: "AsyncWriter | None" = None,
     ):
         raise NotImplementedError()
 

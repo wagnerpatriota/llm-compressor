@@ -94,6 +94,36 @@ def test_streamed_update_preserves_shard_neighbors_and_nonpersistent_buffers(tmp
         writer.abort()
 
 
+def test_intermediate_pass_keeps_regular_offloads_and_restores_policy(tmp_path):
+    writer = AsyncWriter(output_dir=tmp_path, streaming_save=True)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted pass"):
+            with writer.offload_only():
+                assert not writer.checkpoint_writes_enabled
+                with pytest.raises(RuntimeError, match="intermediate pass"):
+                    writer.add_tensor("intermediate", torch.zeros(4))
+                path, key = writer.write_tensor(
+                    "weight",
+                    torch.zeros(4),
+                    cache_path=str(tmp_path / "cache.safetensors"),
+                )
+                writer.wait(path)
+                torch.testing.assert_close(load_file(path)[key], torch.zeros(4))
+                with writer.offload_only():
+                    assert not writer.checkpoint_writes_enabled
+                assert not writer.checkpoint_writes_enabled
+                raise RuntimeError("interrupted pass")
+        assert writer.checkpoint_writes_enabled
+        path, key = writer.write_tensor(
+            "weight", torch.ones(4), cache_path=str(tmp_path / "unused.safetensors")
+        )
+        writer.wait_all()
+        writer.validate_coverage({"weight"})
+        torch.testing.assert_close(load_file(path)[key], torch.ones(4))
+    finally:
+        writer.abort()
+
+
 def test_backpressure_reserves_capacity_before_snapshotting_next_batch(
     tmp_path, monkeypatch
 ):

@@ -94,6 +94,10 @@ class AsyncWriter:
 
         self._defer_errors = bool(defer_errors)
         self.streaming_save = streaming_save
+        self._checkpoint_writes_enabled = True
+        # Set on every rank once a final sequential pass validates its checkpoint.
+        # Runs ending in data-free execution use the ordinary save path instead.
+        self.checkpoint_ready = False
         self.output_dir = (
             Path(output_dir).expanduser().resolve()
             if streaming_save and output_dir is not None
@@ -285,6 +289,20 @@ class AsyncWriter:
         with self._condition:
             return self._active_batch is not None
 
+    @property
+    def checkpoint_writes_enabled(self) -> bool:
+        return self.streaming_save and self._checkpoint_writes_enabled
+
+    @contextlib.contextmanager
+    def offload_only(self) -> Iterator[None]:
+        """Keep intermediate modifier passes in regular offload storage."""
+        previous = self._checkpoint_writes_enabled
+        self._checkpoint_writes_enabled = False
+        try:
+            yield
+        finally:
+            self._checkpoint_writes_enabled = previous
+
     def write_tensor(
         self,
         name: str | None,
@@ -299,7 +317,7 @@ class AsyncWriter:
                 return self.write_tensor(
                     name, tensor, cache_path=cache_path, persistent=persistent
                 )
-        if self.streaming_save and persistent:
+        if self.checkpoint_writes_enabled and persistent:
             if name is None:
                 raise ValueError("Checkpoint tensors require a model tensor name")
             return self.add_tensor(name, tensor)
@@ -363,6 +381,10 @@ class AsyncWriter:
         """Snapshot a model tensor and return its assigned shard path and key."""
         if not self.streaming_save:
             raise RuntimeError("Checkpoint tensors require streaming_save=True")
+        if not self._checkpoint_writes_enabled:
+            raise RuntimeError(
+                "Checkpoint tensors cannot be added by an intermediate pass"
+            )
         assert self.output_dir is not None
         if not self.is_source:
             raise RuntimeError("Only the source rank can submit checkpoint tensors")
