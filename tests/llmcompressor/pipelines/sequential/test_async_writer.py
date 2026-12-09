@@ -10,25 +10,38 @@ import pytest
 import torch
 import torch.distributed as dist
 from compressed_tensors.offload import update_offload_parameter
+from compressed_tensors.offload.cache import CPUCache, DiskCache
+from compressed_tensors.offload.cache.dist_cpu import DistributedCPUCache
+from compressed_tensors.offload.cache.dist_disk import DistributedDiskCache
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader
 from transformers import AutoModelForCausalLM, LlamaConfig
 
 from llmcompressor.entrypoints.oneshot import Oneshot
 from llmcompressor.modifiers.quantization import QuantizationModifier
-from llmcompressor.pipelines.sequential.async_cache import (
-    AsyncDiskCache,
-    offload_module,
-)
-from llmcompressor.pipelines.sequential.async_writer import (
-    AsyncWriter,
-    StreamingCheckpoint,
-)
-from tests.testing_utils import torchrun
+from llmcompressor.pipelines.sequential.async_writer import AsyncWriter
+from llmcompressor.pipelines.sequential.offload import subgraph_offload_modules
+from tests.testing_utils import requires_gpu, torchrun
+
+
+def _offload(model, writer, directory, destination="disk"):
+    subgraph_offload_modules(
+        {"layer": model},
+        {
+            "layer": {
+                "onload_device": "cpu",
+                "offload_device": destination,
+                **({"offload_dir": directory} if destination == "disk" else {}),
+            }
+        },
+        writer,
+    )
 
 
 @pytest.mark.parametrize("streaming_save", [False, True])
-def test_cache_waits_for_stable_snapshot(tmp_path, monkeypatch, streaming_save):
+def test_writer_owns_stable_snapshots_until_serialization(
+    tmp_path, monkeypatch, streaming_save
+):
     started, release = threading.Event(), threading.Event()
     write = AsyncWriter._write_atomically
 
@@ -38,283 +51,201 @@ def test_cache_waits_for_stable_snapshot(tmp_path, monkeypatch, streaming_save):
         write(*args)
 
     monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(delayed_write))
-    tensor = torch.arange(8.0)
+    model = torch.nn.Linear(4, 4)
+    model.register_buffer("scratch", torch.arange(4.0), persistent=False)
+    original = model.weight
+    expected = original.detach().clone()
     writer = AsyncWriter(
         output_dir=tmp_path / "checkpoint", streaming_save=streaming_save
     )
     try:
-        with writer.batch():
-            cache = AsyncDiskCache.from_mapping(
-                {"weight": tensor},
-                onload_device="cpu",
-                offload_dir=tmp_path / "offload",
-                async_writer=writer,
-                module_name="layer",
-            )
-        tensor.add_(100)
+        _offload(model, writer, tmp_path / "offload")
+        with torch.no_grad():
+            original.add_(100)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(lambda: cache["weight"])
+            close = executor.submit(writer.close)
             try:
                 assert started.wait(timeout=5)
-                assert not future.done()
+                with pytest.raises(TimeoutError):
+                    close.result(timeout=0.1)
             finally:
                 release.set()
-            torch.testing.assert_close(future.result(timeout=5), torch.arange(8.0))
+            close.result(timeout=5)
+        assert writer.closed
+        assert type(model._parameters) is DiskCache
+        assert not hasattr(model._parameters, "async_writer")
+        torch.testing.assert_close(model.weight, expected)
+        torch.testing.assert_close(model.scratch, torch.arange(4.0))
+        if streaming_save:
+            writer.validate_coverage({"layer.weight", "layer.bias"})
+            writer.publish()
+            index = json.loads((writer.output_dir / writer.INDEX_NAME).read_text())
+            assert set(index["weight_map"]) == {"layer.weight", "layer.bias"}
     finally:
         release.set()
         writer.abort()
 
 
-def test_streamed_update_preserves_shard_neighbors_and_nonpersistent_buffers(tmp_path):
-    model = torch.nn.Linear(4, 4)
-    model.register_buffer("scratch", torch.arange(4.0), persistent=False)
-    expected_bias = model.bias.detach().clone()
-    writer = AsyncWriter(output_dir=tmp_path / "checkpoint", streaming_save=True)
-    try:
-        with writer.batch():
-            offload_module(
-                model,
-                async_writer=writer,
-                module_name="layer",
-                onload_device="cpu",
-                offload_device="disk",
-                offload_dir=tmp_path / "offload",
-            )
-        writer.wait_all()
-        update_offload_parameter(model, "weight", torch.ones(4, 4))
-        torch.testing.assert_close(model.scratch, torch.arange(4.0))
-        writer.validate_coverage({"layer.weight", "layer.bias"})
-        writer.publish()
-        index = json.loads(
-            (tmp_path / "checkpoint/model.safetensors.index.json").read_text()
-        )
-        assert set(index["weight_map"]) == {"layer.weight", "layer.bias"}
-        shard = tmp_path / "checkpoint" / index["weight_map"]["layer.weight"]
-        saved = load_file(shard)
-        torch.testing.assert_close(saved["layer.weight"], torch.ones(4, 4))
-        torch.testing.assert_close(saved["layer.bias"], expected_bias)
-    finally:
-        writer.abort()
-
-
-def test_completed_checkpoint_stops_worker_and_rejects_tensor_updates(tmp_path):
-    model = torch.nn.Linear(4, 4)
-    model.register_buffer("scratch", torch.zeros(4), persistent=False)
-    writer = AsyncWriter(
-        output_dir=tmp_path / "checkpoint", stage="quant_stage", streaming_save=True
-    )
-    try:
-        with writer.batch():
-            offload_module(
-                model,
-                async_writer=writer,
-                module_name="layer",
-                onload_device="cpu",
-                offload_device="disk",
-                offload_dir=tmp_path / "offload",
-            )
-        checkpoint = writer.finish_checkpoint()
-        assert not writer._thread.is_alive()
-        assert checkpoint.output_dir == (tmp_path / "checkpoint/quant_stage").resolve()
-        assert model._parameters.async_writer is writer
-        assert writer.closed
-        expected = model.weight.clone()
-        with pytest.raises(RuntimeError, match="read-only after calibration"):
-            update_offload_parameter(model, "weight", torch.ones(4, 4))
-        with pytest.raises(RuntimeError, match="read-only after calibration"):
-            del model._parameters["weight"]
-        torch.testing.assert_close(model.weight, expected)
-        update_offload_parameter(model, "scratch", torch.ones(4))
-        torch.testing.assert_close(model.scratch, torch.ones(4))
-        checkpoint.publish()
-        assert (checkpoint.output_dir / checkpoint.INDEX_NAME).is_file()
-    finally:
-        writer.abort()
-
-
-def test_regular_cache_uses_synchronous_writes_after_writer_closes(
-    tmp_path, monkeypatch
-):
+@pytest.mark.parametrize("destination", ["cpu", "disk"])
+def test_offloading_leaves_ordinary_mutable_ct_caches(tmp_path, destination):
     model = torch.nn.Linear(4, 4)
     with AsyncWriter() as writer:
-        offload_module(
-            model,
-            async_writer=writer,
-            onload_device="cpu",
-            offload_device="disk",
-            offload_dir=tmp_path,
-        )
+        _offload(model, writer, tmp_path, destination)
     assert writer.closed
-
-    def fail(*args, **kwargs):
-        raise AssertionError("Closed writer must not receive file writes")
-
-    monkeypatch.setattr(writer, "write_tensor", fail)
+    assert type(model._parameters) is (CPUCache if destination == "cpu" else DiskCache)
     model.register_parameter("packed", torch.nn.Parameter(torch.ones(2, 2)))
     model.weight = torch.nn.Parameter(torch.full((2, 4), 3.0))
     update_offload_parameter(model, "bias", torch.ones(4))
     torch.testing.assert_close(model.packed, torch.ones(2, 2))
     torch.testing.assert_close(model.weight, torch.full((2, 4), 3.0))
     torch.testing.assert_close(model.bias, torch.ones(4))
-    del model._parameters["packed"]
-    assert "packed" not in model._parameters
 
 
-def test_cache_waits_for_pending_write_during_writer_shutdown(tmp_path, monkeypatch):
-    release, closing, reading = threading.Event(), threading.Event(), threading.Event()
+def test_saving_accumulates_subgraphs_into_write_once_shards(tmp_path, monkeypatch):
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    writes = []
     write = AsyncWriter._write_atomically
 
-    def delayed_write(*args):
-        assert release.wait(timeout=10)
-        write(*args)
+    def record(path, tensors):
+        writes.append(path)
+        write(path, tensors)
 
-    monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(delayed_write))
-    writer = AsyncWriter()
-    join = writer._queue.join
-
-    def wait_for_queue():
-        closing.set()
-        join()
-
-    monkeypatch.setattr(writer._queue, "join", wait_for_queue)
+    monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(record))
+    writer = AsyncWriter(
+        output_dir=tmp_path / "checkpoint", streaming_save=True, max_shard_size=1000
+    )
     try:
-        cache = AsyncDiskCache.from_mapping(
-            {"weight": torch.arange(4.0)},
-            async_writer=writer,
-            module_name="layer",
-            onload_device="cpu",
-            offload_dir=tmp_path,
-        )
-
-        def read_weight():
-            reading.set()
-            return cache["weight"]
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            close = executor.submit(writer.close)
-            try:
-                assert closing.wait(timeout=5)
-                assert not writer.closed
-                read = executor.submit(read_weight)
-                assert reading.wait(timeout=5)
-                with pytest.raises(TimeoutError):
-                    read.result(timeout=0.1)
-            finally:
-                release.set()
-            close.result(timeout=5)
-            torch.testing.assert_close(read.result(timeout=5), torch.arange(4.0))
-        assert writer.closed
+        for name, module in model.named_children():
+            subgraph_offload_modules(
+                {name: module},
+                {name: {"onload_device": "cpu", "offload_device": "cpu"}},
+                writer,
+            )
+        writer.close()
+        writer.validate_coverage(set(expected))
+        writer.publish()
+        assert len(writes) == 1
+        torch.testing.assert_close(load_file(writes[0]), expected, rtol=0, atol=0)
     finally:
-        release.set()
         writer.abort()
 
 
-def test_backpressure_reserves_capacity_before_snapshotting_next_batch(
-    tmp_path, monkeypatch
-):
-    started, release, producer_started, producer_entered = (
-        threading.Event(),
-        threading.Event(),
-        threading.Event(),
-        threading.Event(),
-    )
+def test_backpressure_precedes_next_subgraph_snapshot(tmp_path, monkeypatch):
+    started, release = threading.Event(), threading.Event()
     write = AsyncWriter._write_atomically
 
-    def delayed_write(*args):
+    def delayed(*args):
         started.set()
         assert release.wait(timeout=10)
         write(*args)
 
-    monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(delayed_write))
-    writer = AsyncWriter()
+    monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(delayed))
+    writer = AsyncWriter(max_queued_batches=1)
     try:
         for index in range(2):
-            with writer.batch():
-                writer.write_tensor(
-                    "weight",
-                    torch.ones(4),
-                    cache_path=str(tmp_path / f"{index}.safetensors"),
-                )
-            assert started.wait(timeout=5)
-
-        def produce():
-            producer_started.set()
-            with writer.batch():
-                producer_entered.set()
-
+            _offload(torch.nn.Linear(4, 4), writer, tmp_path / str(index))
+        assert started.wait(timeout=5)
+        next_module = torch.nn.Linear(4, 4)
         with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(produce)
+            future = executor.submit(_offload, next_module, writer, tmp_path / "next")
             try:
-                assert producer_started.wait(timeout=5)
-                assert not producer_entered.wait(timeout=0.1)
+                with pytest.raises(TimeoutError):
+                    future.result(timeout=0.1)
+                assert not isinstance(next_module._parameters, (CPUCache, DiskCache))
             finally:
                 release.set()
             future.result(timeout=5)
-        writer.flush()
+        writer.close()
     finally:
         release.set()
-        writer.close()
+        writer.abort()
 
 
+def test_context_aborts_incomplete_shards(tmp_path):
+    writer = AsyncWriter(output_dir=tmp_path, streaming_save=True)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with writer:
+            _offload(torch.nn.Linear(4, 4), writer, tmp_path / "cache")
+            raise RuntimeError("interrupted")
+    assert writer.closed
+    assert not list(tmp_path.glob(f"{writer.SHARD_PREFIX}*"))
+    assert not (tmp_path / writer.INDEX_NAME).exists()
+
+
+@requires_gpu(1)
+@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA storage-reuse regression")
 @pytest.mark.parametrize("streaming_save", [False, True])
+@pytest.mark.parametrize("destination", ["cpu", "disk"])
+def test_cuda_d2h_waits_for_compute_and_retains_source_storage(
+    tmp_path, streaming_save, destination
+):
+    model = torch.nn.Linear(1024, 1024, bias=False, device="cuda")
+    torch.get_device_module()._sleep(20_000_000)
+    with torch.no_grad():
+        model.weight.fill_(3)
+    writer = AsyncWriter(
+        output_dir=tmp_path / "checkpoint", streaming_save=streaming_save
+    )
+    try:
+        _offload(model, writer, tmp_path / "offload", destination)
+        # Exercise allocator reuse while the copy stream still owns the old storage.
+        replacement = torch.zeros((1024, 1024), device="cuda")
+        writer.close()
+        torch.testing.assert_close(model.weight.cpu(), torch.full((1024, 1024), 3.0))
+        assert replacement.count_nonzero() == 0
+    finally:
+        writer.abort()
+
+
+@pytest.mark.parametrize(
+    "streaming_save,destination", [(False, "cpu"), (False, "disk"), (True, "cpu")]
+)
 @pytest.mark.parametrize("fail_write", [False, True])
 @torchrun(world_size=2)
-def test_distributed_cache_writer(tmp_path, monkeypatch, streaming_save, fail_write):
+def test_distributed_ordinary_ct_caches(
+    tmp_path, monkeypatch, streaming_save, destination, fail_write
+):
     if not dist.is_initialized():
         dist.init_process_group(backend="gloo")
-    group = dist.new_group(backend="gloo")
     paths = [str(tmp_path) if dist.get_rank() == 0 else None]
     dist.broadcast_object_list(paths, src=0)
     directory = Path(paths[0])
-    writer = AsyncWriter(
-        output_dir=directory / "checkpoint", streaming_save=streaming_save
-    )
+    model = torch.nn.Linear(4, 4)
+    expected = model.weight.detach().clone()
+    dist.broadcast(expected, src=0)
     if fail_write and dist.get_rank() == 0:
 
         def fail(*args):
-            raise OSError("injected write failure")
+            raise OSError("injected worker failure")
 
-        monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(fail))
-    model = torch.nn.Linear(4, 4)
+        monkeypatch.setattr(AsyncWriter, "_write_batch", staticmethod(fail))
+    writer = AsyncWriter(
+        output_dir=directory / "checkpoint", streaming_save=streaming_save
+    )
     try:
-        with writer.batch():
-            offload_module(
-                model,
-                async_writer=writer,
-                module_name="layer",
-                onload_device="cpu",
-                offload_device="disk",
-                offload_dir=directory / "offload",
-            )
+        _offload(model, writer, directory / "offload", destination)
         if fail_write:
-            # Streaming tensors are still in a partial shard until wait_all().
-            try:
-                writer.wait_all()
-            except RuntimeError:
-                pass
-            with pytest.raises(RuntimeError, match="rank 0:"):
-                writer.flush_distributed(group)
-        else:
-            writer.wait_all()
-            writer.flush_distributed(group)
-            weight = model.weight
-            expected = weight.clone()
-            dist.broadcast(expected, src=0)
-            torch.testing.assert_close(weight, expected)
-            if streaming_save:
-                writer.validate_coverage({"layer.weight", "layer.bias"})
-                writer.publish()
-                with pytest.raises(RuntimeError, match="read-only after calibration"):
-                    update_offload_parameter(model, "weight", torch.ones_like(weight))
-                with pytest.raises(RuntimeError, match="read-only after calibration"):
-                    del model._parameters["weight"]
-            else:
+            with pytest.raises(RuntimeError, match="injected worker failure"):
                 writer.close()
+        else:
+            writer.close()
+            expected_class = (
+                DistributedDiskCache
+                if streaming_save or destination == "disk"
+                else DistributedCPUCache
+            )
+            assert type(model._parameters) is expected_class
+            torch.testing.assert_close(model.weight, expected)
+            if streaming_save:
+                writer.publish()
+                dist.barrier()
+                assert (writer.output_dir / writer.INDEX_NAME).exists()
+            else:
                 model.register_parameter("packed", torch.nn.Parameter(torch.ones(2, 2)))
                 torch.testing.assert_close(model.packed, torch.ones(2, 2))
     finally:
         writer.abort()
-        dist.destroy_process_group(group)
 
 
 @pytest.mark.parametrize("streaming_save", [False, True])
@@ -352,9 +283,10 @@ def test_distributed_sequential_save_uses_ct_main(tmp_path, streaming_save):
         streaming_save=streaming_save,
         output_dir=str(directory / "checkpoint"),
     )
-    data = DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
     try:
-        run.apply_recipe_modifiers(data)
+        run.apply_recipe_modifiers(
+            DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
+        )
         expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
         model.save_pretrained(directory / "checkpoint")
         saved = {}
@@ -362,5 +294,5 @@ def test_distributed_sequential_save_uses_ct_main(tmp_path, streaming_save):
             saved.update(load_file(shard))
         torch.testing.assert_close(saved, expected, rtol=0, atol=0)
     finally:
-        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()

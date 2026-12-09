@@ -21,7 +21,6 @@ from llmcompressor.modifiers.gptq import GPTQModifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.pipelines.sequential.async_writer import (
     AsyncWriter,
-    StreamingCheckpoint,
 )
 
 
@@ -63,13 +62,13 @@ def test_restructured_checkpoint_matches_calibrated_model(
             )
 
     submitted = []
-    submit = AsyncWriter.submit
+    write = AsyncWriter._write_atomically
 
-    def track_submit(self, path, tensors):
+    def track_submit(path, tensors):
         submitted.append(path)
-        return submit(self, path, tensors)
+        return write(path, tensors)
 
-    monkeypatch.setattr(AsyncWriter, "submit", track_submit)
+    monkeypatch.setattr(AsyncWriter, "_write_atomically", staticmethod(track_submit))
     output_dir = tmp_path / "checkpoint"
     run = Oneshot(
         model=model,
@@ -98,7 +97,7 @@ def test_restructured_checkpoint_matches_calibrated_model(
         run.apply_recipe_modifiers(data)
         assert len(async_writers) == 1
         assert async_writers[0].streaming_save is streaming_save
-        assert not async_writers[0]._thread.is_alive()
+        assert async_writers[0].closed
         expected = {
             name: tensor.detach().clone() for name, tensor in model.state_dict().items()
         }
@@ -118,12 +117,12 @@ def test_restructured_checkpoint_matches_calibrated_model(
         torch.testing.assert_close(saved, expected, rtol=0, atol=0)
         assert (output_dir / "config.json").is_file()
     finally:
-        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()
 
 
 @pytest.mark.parametrize("fail_save", [False, True])
-def test_regular_caches_retain_closed_writer_after_pipeline(
+def test_regular_offload_finishes_before_saving(
     tmp_path, monkeypatch, fail_save, async_writers
 ):
     config = LlamaConfig(
@@ -165,7 +164,7 @@ def test_regular_caches_retain_closed_writer_after_pipeline(
         assert len(async_writers) == 1
         writer = async_writers[0]
         observed.append(writer)
-        assert not writer._thread.is_alive()
+        assert writer.closed
         assert not writer.streaming_save
         if fail_save:
             raise RuntimeError("injected save failure")
@@ -179,15 +178,8 @@ def test_regular_caches_retain_closed_writer_after_pipeline(
     else:
         run()
     assert observed == async_writers
-    assert not async_writers[0]._thread.is_alive()
-    cached_writers = [
-        cache.async_writer
-        for module in model.modules()
-        for cache in (module._parameters, module._buffers)
-        if hasattr(cache, "async_writer")
-    ]
-    assert cached_writers
-    assert all(
-        writer is async_writers[0] and writer.closed for writer in cached_writers
-    )
+    assert async_writers[0].closed
+    for module in model.modules():
+        for cache in (module._parameters, module._buffers):
+            assert not hasattr(cache, "async_writer")
     assert all(not tensor.is_meta for tensor in model.state_dict().values())

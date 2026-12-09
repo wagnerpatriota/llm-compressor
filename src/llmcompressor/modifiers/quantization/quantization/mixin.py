@@ -266,10 +266,8 @@ class QuantizationMixin(HooksMixin):
         self.remove_hooks(self._calibration_hooks)
         modules = dict(match_named_modules(model, self.resolved_targets, self.ignore))
 
-        # observer statistics are consumed when qparams are updated. Modules which
-        # still have statistics were never passed to `on_sequential_epoch_end`, for
-        # example modules which are traced through rather than called by a sequential
-        # subgraph (e.g. attention when using `sequential_targets="Linear"`)
+        # Subgraph calibration consumes observer statistics before offloading the
+        # same modules. Remaining statistics indicate incomplete calibration.
         remaining = {
             name: module
             for name, module in modules.items()
@@ -279,18 +277,27 @@ class QuantizationMixin(HooksMixin):
             module_types = sorted(
                 {type(module).__name__ for module in remaining.values()}
             )
-            logger.warning(
-                f"Found {len(remaining)} modules of type(s) {module_types} which were "
-                "calibrated but not quantized. This can occur when setting highly "
-                "granular sequential targets. Consider setting less granular "
-                "sequential targets for better performance. Quantizing remaining "
-                "modules now."
-            )
-            self.on_sequential_epoch_end(
-                active_session().state,
-                Event(type_=EventType.SEQUENTIAL_EPOCH_END),
-                modules=remaining,
-            )
+            if hasattr(model, "_llmcompressor_checkpoint"):
+                logger.warning(
+                    f"Found unconsumed observer statistics in {list(remaining)} "
+                    "after sequential calibration. Final checkpoint shards may be "
+                    "inaccurate. Skipping late quantization because streamed tensors "
+                    "are final; check modifier calibration and sequential targets."
+                )
+            else:
+                logger.warning(
+                    f"Found {len(remaining)} modules of type(s) {module_types} "
+                    "which were "
+                    "calibrated but not quantized. This can occur when setting highly "
+                    "granular sequential targets. Consider setting less granular "
+                    "sequential targets for better performance. Quantizing remaining "
+                    "modules now."
+                )
+                self.on_sequential_epoch_end(
+                    active_session().state,
+                    Event(type_=EventType.SEQUENTIAL_EPOCH_END),
+                    modules=remaining,
+                )
 
         for module in modules.values():
             freeze_module_quantization(module)  # remove observers

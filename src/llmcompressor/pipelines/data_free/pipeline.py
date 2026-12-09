@@ -7,8 +7,8 @@ from torch.utils.data.dataloader import DataLoader
 from llmcompressor.core.session_functions import LifecycleCallbacks
 from llmcompressor.pipelines.registry import CalibrationPipeline
 from llmcompressor.pipelines.sequential.offload import (
+    offload_modules,
     onload_and_restructure_modules,
-    subgraph_offload_modules,
 )
 from llmcompressor.utils.dev import get_main_device
 
@@ -57,7 +57,7 @@ class DataFreePipeline(CalibrationPipeline):
         offload_kwargs = onload_and_restructure_modules(
             modules, restructure_handler, onload_device
         )
-        subgraph_offload_modules(modules, offload_kwargs)
+        offload_modules(modules, offload_kwargs)
 
         LifecycleCallbacks.calibration_start()
         LifecycleCallbacks.sequential_epoch_end(dict(model.named_modules()))
@@ -66,7 +66,7 @@ class DataFreePipeline(CalibrationPipeline):
         # Restore temporary conversions, then offload the restored modules again.
         modules = dict(model.named_modules())
         restructure_handler.restore_modules(modules)
-        subgraph_offload_modules(
+        offload_modules(
             {
                 name: module
                 for name, module in modules.items()

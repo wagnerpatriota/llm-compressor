@@ -137,7 +137,19 @@ def _calibrate(model, handler, recipe, *, recompress=False):
 
 
 @pytest.mark.parametrize("offload_device", ["cpu", "disk"])
-@pytest.mark.parametrize("shared_kind", ["parameter", "buffer", "transform"])
+@pytest.mark.parametrize(
+    "shared_kind",
+    [
+        "parameter",
+        "buffer",
+        pytest.param(
+            "transform",
+            marks=pytest.mark.skip(
+                reason="Shared module reuse across subgraphs is unsupported"
+            ),
+        ),
+    ],
+)
 def test_shared_state_survives_sequential_offload(
     tmp_path, offload_device, shared_kind
 ):

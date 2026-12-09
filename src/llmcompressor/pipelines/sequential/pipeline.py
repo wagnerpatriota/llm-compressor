@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Iterator
 
 import torch
+from compressed_tensors.utils import patch_attr
 from loguru import logger
 from torch.utils.data.dataloader import DataLoader
 from tqdm import tqdm
@@ -21,9 +22,7 @@ from llmcompressor.pipelines.sequential.error_logging import (
 )
 from llmcompressor.pipelines.sequential.helpers import (
     compress_subgraph_modules,
-    create_distributed_writeback_group,
     find_modules_outside_graph,
-    flush_async_writer,
     handle_sequential_oom,
     partition_subgraphs,
     trace_graph,
@@ -31,7 +30,6 @@ from llmcompressor.pipelines.sequential.helpers import (
     validate_subgraphs,
 )
 from llmcompressor.pipelines.sequential.offload import (
-    _submit_subgraph_staging,
     onload_and_restructure_modules,
     subgraph_offload_modules,
     subgraph_stage_modules,
@@ -218,44 +216,21 @@ class SequentialPipeline(CalibrationPipeline):
                 dataset_args, "stage_weights_in_pinned_memory", False
             )
 
-            distributed_writeback_group = create_distributed_writeback_group(stack)
             # A single worker preserves staging order and bounds staged memory.
             stage_executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
 
             # Prefetch first subgraph modules
             next_subgraph_modules = subgraphs[0].submodule_dict(model)
-            prefetched_staging = _submit_subgraph_staging(
-                stage_executor,
+            prefetched_staging = stage_executor.submit(
+                subgraph_stage_modules,
                 next_subgraph_modules,
-                {},
                 restructure_handler,
-                stage_weights_in_pinned_memory,
-                async_writer,
-                distributed_writeback_group,
+                pin_memory=stage_weights_in_pinned_memory,
             )
 
             for subgraph_index, subgraph in enumerate(subgraphs):
                 subgraph_modules = subgraph.submodule_dict(model)
-                if prefetched_staging is None:
-                    subgraph_stage_modules(
-                        subgraph_modules,
-                        restructure_handler,
-                        pin_memory=stage_weights_in_pinned_memory,
-                        async_writer=async_writer,
-                        distributed_group=distributed_writeback_group,
-                    )
-                    warnings.warn(
-                        "Subgraph prefetching failed for subgraphs "
-                        f"{subgraph_index - 1} to {subgraph_index}. "
-                        "This may be due to overlapping modules between subgraphs. ",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-                else:
-                    _, stage_future = prefetched_staging
-                    # block until stage complete
-                    stage_future.result()
-                prefetched_staging = None
+                prefetched_staging.result()
 
                 # prepare tqdm description texts
                 calib_desc = f"({subgraph_index + 1}/{num_subgraphs}): Calibrating"
@@ -273,14 +248,11 @@ class SequentialPipeline(CalibrationPipeline):
                     next_subgraph_modules = subgraphs[
                         subgraph_index + 1
                     ].submodule_dict(model)
-                    prefetched_staging = _submit_subgraph_staging(
-                        stage_executor,
+                    prefetched_staging = stage_executor.submit(
+                        subgraph_stage_modules,
                         next_subgraph_modules,
-                        subgraph_modules,
                         restructure_handler,
-                        stage_weights_in_pinned_memory,
-                        async_writer,
-                        distributed_writeback_group,
+                        pin_memory=stage_weights_in_pinned_memory,
                     )
 
                 #######################
@@ -375,14 +347,15 @@ class SequentialPipeline(CalibrationPipeline):
                 persistent_offload_kwargs,
                 async_writer=async_writer,
             )
-            # Calibration-end callbacks may read/update disk-backed parameters,
-            # so submit the partial checkpoint shard before running them.
-            flush_async_writer(async_writer, distributed_writeback_group)
-
-            # Calibration-end callbacks may finish qparams for modules outside
-            # the selected targets. Finish these updates before freezing shards.
-            LifecycleCallbacks.calibration_end()
-            flush_async_writer(async_writer, distributed_writeback_group)
+            # Later pipelines and calibration-end callbacks see fully populated,
+            # ordinary CT caches. Saving never rewrites an already streamed shard.
+            async_writer.close()
+            with (
+                patch_attr(model, "_llmcompressor_checkpoint", async_writer)
+                if streaming_save
+                else contextlib.nullcontext()
+            ):
+                LifecycleCallbacks.calibration_end()
             validate_streaming_checkpoint(model, async_writer)
             if streaming_save:
-                model._llmcompressor_checkpoint = async_writer.finish_checkpoint()
+                model._llmcompressor_checkpoint = async_writer

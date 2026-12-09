@@ -19,7 +19,6 @@ from llmcompressor.modifiers import Modifier
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.pipelines.sequential.async_writer import (
     AsyncWriter,
-    StreamingCheckpoint,
 )
 from tests.testing_utils import torchrun
 
@@ -110,13 +109,19 @@ def test_only_final_sequential_pass_streams_checkpoint(
                     offload_dir=tmp_path / "offload",
                 )
     writes = []
-    write_tensor = AsyncWriter.write_tensor
+    save = AsyncWriter.save
+    offload = AsyncWriter.offload
 
-    def record_write(self, name, tensor, **kwargs):
-        writes.append(self.streaming_save)
-        return write_tensor(self, name, tensor, **kwargs)
+    def record_save(self, *args, **kwargs):
+        writes.append(True)
+        return save(self, *args, **kwargs)
 
-    monkeypatch.setattr(AsyncWriter, "write_tensor", record_write)
+    def record_offload(self, *args, **kwargs):
+        writes.append(False)
+        return offload(self, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncWriter, "save", record_save)
+    monkeypatch.setattr(AsyncWriter, "offload", record_offload)
     output_dir = tmp_path / "checkpoint"
     modifiers = [
         _IncrementWeights(requires_calibration_data=needs_data, increment=index + 1)
@@ -144,10 +149,10 @@ def test_only_final_sequential_pass_streams_checkpoint(
             original + sum(range(1, len(passes) + 1)),
         )
         checkpoint_ready = streaming_save and passes[-1]
-        checkpoint = getattr(model, StreamingCheckpoint.MODEL_ATTRIBUTE, None)
+        checkpoint = getattr(model, AsyncWriter.MODEL_ATTRIBUTE, None)
         assert (checkpoint is not None) is checkpoint_ready
         assert len(async_writers) == sum(passes)
-        assert all(not writer._thread.is_alive() for writer in async_writers)
+        assert all(writer.closed for writer in async_writers)
         assert any(writes) is checkpoint_ready
         if not any(passes):
             assert writes == []
@@ -166,7 +171,7 @@ def test_only_final_sequential_pass_streams_checkpoint(
             saved.update(load_file(shard))
         torch.testing.assert_close(saved, expected, rtol=0, atol=0)
     finally:
-        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()
 
 
@@ -191,7 +196,7 @@ def test_final_sequential_checkpoint_requires_layerwise_compression(
                 )
             )
     finally:
-        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()
 
 
@@ -231,7 +236,7 @@ def test_transform_then_quantization_saves_final_weights(
         run.apply_recipe_modifiers(
             DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
         )
-        checkpoint = getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None)
+        checkpoint = getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None)
         assert (checkpoint is not None) is (streaming_save and final_needs_data)
         run.model.save_pretrained(output_dir)
         saved = {}
@@ -243,13 +248,13 @@ def test_transform_then_quantization_saves_final_weights(
         }
         torch.testing.assert_close(saved, expected, rtol=0, atol=0)
     finally:
-        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()
 
 
 @pytest.mark.parametrize("streaming_save", [False, True])
 @pytest.mark.parametrize("at_finalization", [False, True])
-def test_checkpoint_freezes_after_calibration_end(
+def test_streaming_handoff_precedes_final_callbacks(
     tmp_path, composition_model, streaming_save, at_finalization, async_writers
 ):
     model = composition_model
@@ -269,10 +274,13 @@ def test_checkpoint_freezes_after_calibration_end(
         data = DataLoader(
             [{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None
         )
-        if at_finalization and streaming_save:
-            with pytest.raises(RuntimeError, match="read-only after calibration"):
+        if streaming_save:
+            with pytest.raises(AssertionError, match="Attempted to write"):
                 run.apply_recipe_modifiers(data)
-            torch.testing.assert_close(layer.weight, original + 1)
+            if at_finalization:
+                torch.testing.assert_close(layer.weight, original + 1)
+            else:
+                assert not list((tmp_path / "checkpoint").glob("*.safetensors"))
         else:
             run.apply_recipe_modifiers(data)
             torch.testing.assert_close(layer.weight, original + 2)
@@ -283,9 +291,9 @@ def test_checkpoint_freezes_after_calibration_end(
             torch.testing.assert_close(
                 saved["model.layers.0.self_attn.q_proj.weight"], original + 2
             )
-        assert all(not writer._thread.is_alive() for writer in async_writers)
+        assert all(writer.closed for writer in async_writers)
     finally:
-        if checkpoint := getattr(model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()
 
 
@@ -337,13 +345,13 @@ quant_stage:
         )
         with pytest.raises(RuntimeError, match="injected metadata save failure"):
             run()
-        assert not (stage_dir / StreamingCheckpoint.INDEX_NAME).exists()
-        assert not list(stage_dir.glob(f"{StreamingCheckpoint.SHARD_PREFIX}*"))
+        assert not (stage_dir / AsyncWriter.INDEX_NAME).exists()
+        assert not list(stage_dir.glob(f"{AsyncWriter.SHARD_PREFIX}*"))
     else:
         run()
         assert (stage_dir / "config.json").is_file()
         assert (stage_dir / "processor.marker").is_file()
-        assert (stage_dir / StreamingCheckpoint.INDEX_NAME).exists() is streaming_save
+        assert (stage_dir / AsyncWriter.INDEX_NAME).exists() is streaming_save
         saved = {}
         for shard in stage_dir.glob("*.safetensors"):
             saved.update(load_file(shard))
@@ -354,7 +362,7 @@ quant_stage:
         torch.testing.assert_close(saved, expected, rtol=0, atol=0)
     assert run.output_dir == str(output_dir)
     assert len(async_writers) == 1
-    assert all(not writer._thread.is_alive() for writer in async_writers)
+    assert all(writer.closed for writer in async_writers)
     assert not list(output_dir.glob("*.safetensors"))
 
 
@@ -381,15 +389,12 @@ def test_pipeline_failure_stops_its_writer(
             DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
         )
     assert len(async_writers) == 1
-    assert not async_writers[0]._thread.is_alive()
-    assert not hasattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE)
-    assert not list(
-        (tmp_path / "checkpoint").glob(f"{StreamingCheckpoint.SHARD_PREFIX}*")
-    )
+    assert async_writers[0].closed
+    assert not hasattr(run.model, AsyncWriter.MODEL_ATTRIBUTE)
+    assert not list((tmp_path / "checkpoint").glob(f"{AsyncWriter.SHARD_PREFIX}*"))
     for module in run.model.modules():
         for cache in (module._parameters, module._buffers):
-            if writer := getattr(cache, "async_writer", None):
-                assert writer.closed
+            assert not hasattr(cache, "async_writer")
 
 
 def test_streaming_save_rejects_other_destination_without_losing_shards(
@@ -412,9 +417,9 @@ def test_streaming_save_rejects_other_destination_without_losing_shards(
         with pytest.raises(ValueError, match="must be saved to"):
             run.model.save_pretrained(tmp_path / "other")
         run.model.save_pretrained(output_dir)
-        assert (output_dir / StreamingCheckpoint.INDEX_NAME).is_file()
+        assert (output_dir / AsyncWriter.INDEX_NAME).is_file()
     finally:
-        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()
 
 
@@ -436,7 +441,7 @@ def test_reusing_model_does_not_reuse_previous_checkpoint(
     )
     first.apply_recipe_modifiers(data)
     first.model.save_pretrained(first_dir)
-    previous = getattr(first.model, StreamingCheckpoint.MODEL_ATTRIBUTE)
+    previous = getattr(first.model, AsyncWriter.MODEL_ATTRIBUTE)
     output_dir = tmp_path / "second"
     run = Oneshot(
         model=first.model,
@@ -449,7 +454,7 @@ def test_reusing_model_does_not_reuse_previous_checkpoint(
     )
     try:
         run.apply_recipe_modifiers(data)
-        checkpoint = getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None)
+        checkpoint = getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None)
         assert checkpoint is not previous
         assert (checkpoint is not None) is (streaming_save and pipeline == "sequential")
         expected = {
@@ -471,9 +476,9 @@ def test_reusing_model_does_not_reuse_previous_checkpoint(
                 torch.testing.assert_close(
                     getattr(module, buffer), buffers[f"{name}.{buffer}"]
                 )
-        assert (first_dir / StreamingCheckpoint.INDEX_NAME).is_file()
+        assert (first_dir / AsyncWriter.INDEX_NAME).is_file()
     finally:
-        if checkpoint := getattr(run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None):
+        if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()
 
 
@@ -514,7 +519,7 @@ def test_distributed_wrappers_share_final_checkpoint_policy(
                     [{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None
                 )
             )
-            checkpoint = getattr(model, StreamingCheckpoint.MODEL_ATTRIBUTE, None)
+            checkpoint = getattr(model, AsyncWriter.MODEL_ATTRIBUTE, None)
             assert (checkpoint is not None) is passes[-1]
             expected = {
                 name: tensor.detach().cpu().clone()
@@ -527,7 +532,149 @@ def test_distributed_wrappers_share_final_checkpoint_policy(
                 saved.update(load_file(shard))
             torch.testing.assert_close(saved, expected, rtol=0, atol=0)
         finally:
-            if checkpoint := getattr(
-                run.model, StreamingCheckpoint.MODEL_ATTRIBUTE, None
-            ):
+            if checkpoint := getattr(run.model, AsyncWriter.MODEL_ATTRIBUTE, None):
                 checkpoint.abort()
+
+
+@pytest.mark.parametrize("streaming_save", [False, True])
+@pytest.mark.parametrize("targets", [["LlamaDecoderLayer"], ["Linear"]])
+@pytest.mark.parametrize("modifier_type", ["quantization", "gptq"])
+def test_subgraph_callbacks_consume_statistics_before_offload(
+    tmp_path, monkeypatch, composition_model, streaming_save, targets, modifier_type
+):
+    from importlib import import_module
+
+    from llmcompressor.modifiers.gptq import GPTQModifier
+    from llmcompressor.modifiers.quantization.quantization.mixin import (
+        _has_observer_statistics,
+    )
+
+    sequential = import_module("llmcompressor.pipelines.sequential.pipeline")
+    epoch = LifecycleCallbacks.sequential_epoch_end
+    end = LifecycleCallbacks.calibration_end
+    offload = sequential.subgraph_offload_modules
+    epochs, offloads = [], []
+    model = composition_model
+
+    def record_epoch(modules):
+        epochs.append(modules)
+        epoch(modules)
+        assert not any(_has_observer_statistics(module) for module in modules.values())
+
+    def record_offload(modules, *args, **kwargs):
+        assert not any(_has_observer_statistics(module) for module in modules.values())
+        if any(modules is entry for entry in epochs):
+            offloads.append(modules)
+        return offload(modules, *args, **kwargs)
+
+    def check_end():
+        assert not [
+            name
+            for name, module in model.named_modules()
+            if _has_observer_statistics(module)
+        ]
+        return end()
+
+    monkeypatch.setattr(LifecycleCallbacks, "sequential_epoch_end", record_epoch)
+    monkeypatch.setattr(LifecycleCallbacks, "calibration_end", check_end)
+    monkeypatch.setattr(sequential, "subgraph_offload_modules", record_offload)
+    modifier = GPTQModifier if modifier_type == "gptq" else QuantizationModifier
+    run = Oneshot(
+        model=model,
+        processor=object(),
+        pipeline="sequential",
+        sequential_targets=targets,
+        recipe=modifier(
+            config_groups={
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 8, "strategy": "channel"},
+                    "input_activations": {
+                        "num_bits": 8,
+                        "strategy": "tensor",
+                        "dynamic": False,
+                    },
+                }
+            },
+            ignore=["lm_head"],
+        ),
+        layerwise_compression=True,
+        streaming_save=streaming_save,
+        output_dir=str(tmp_path / "checkpoint"),
+    )
+    try:
+        run.apply_recipe_modifiers(
+            DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
+        )
+        assert len(offloads) == len(epochs) > 0
+    finally:
+        if checkpoint := getattr(model, AsyncWriter.MODEL_ATTRIBUTE, None):
+            checkpoint.abort()
+
+
+@pytest.mark.parametrize("streaming_save", [False, True])
+def test_leftover_statistics_warn_without_rewriting_streamed_tensors(
+    tmp_path, monkeypatch, composition_model, streaming_save
+):
+    from importlib import import_module
+
+    mixin = import_module("llmcompressor.modifiers.quantization.quantization.mixin")
+    model = composition_model
+    end = LifecycleCallbacks.calibration_end
+    messages, scales = [], []
+
+    def inject_unconsumed_statistics():
+        assert not any(
+            mixin._has_observer_statistics(module) for module in model.modules()
+        )
+        layer = model.model.layers[0].self_attn.q_proj
+        scales.append(layer.input_scale.detach().clone())
+        layer.input_observer(torch.full((1, 16), 1000.0))
+        end()
+
+    monkeypatch.setattr(
+        LifecycleCallbacks, "calibration_end", inject_unconsumed_statistics
+    )
+    monkeypatch.setattr(mixin.logger, "warning", messages.append)
+    run = Oneshot(
+        model=model,
+        processor=object(),
+        pipeline="sequential",
+        recipe=QuantizationModifier(
+            weight_observer="memoryless_minmax",
+            config_groups={
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": {"num_bits": 8, "strategy": "channel"},
+                    "input_activations": {
+                        "num_bits": 8,
+                        "strategy": "tensor",
+                        "dynamic": False,
+                    },
+                }
+            },
+            ignore=["lm_head"],
+        ),
+        layerwise_compression=streaming_save,
+        streaming_save=streaming_save,
+        output_dir=str(tmp_path / "checkpoint"),
+    )
+    try:
+        run.apply_recipe_modifiers(
+            DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
+        )
+        layer = model.model.layers[0].self_attn.q_proj
+        if streaming_save:
+            assert any(
+                "Final checkpoint shards may be inaccurate" in message
+                for message in messages
+            )
+            torch.testing.assert_close(layer.input_scale, scales[0])
+        else:
+            assert any(
+                "Quantizing remaining modules now" in message for message in messages
+            )
+            assert not torch.allclose(layer.input_scale, scales[0])
+    finally:
+        if checkpoint := getattr(model, AsyncWriter.MODEL_ATTRIBUTE, None):
+            checkpoint.abort()
