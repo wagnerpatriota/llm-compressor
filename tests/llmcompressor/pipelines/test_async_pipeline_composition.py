@@ -613,7 +613,7 @@ def test_subgraph_callbacks_consume_statistics_before_offload(
 
 
 @pytest.mark.parametrize("streaming_save", [False, True])
-def test_leftover_statistics_warn_without_rewriting_streamed_tensors(
+def test_leftover_statistics_warn_and_use_existing_fallback(
     tmp_path, monkeypatch, composition_model, streaming_save
 ):
     from importlib import import_module
@@ -660,21 +660,22 @@ def test_leftover_statistics_warn_without_rewriting_streamed_tensors(
         output_dir=str(tmp_path / "checkpoint"),
     )
     try:
-        run.apply_recipe_modifiers(
-            DataLoader([{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None)
+        data = DataLoader(
+            [{"input_ids": torch.tensor([[1, 2, 3, 4]])}], batch_size=None
         )
-        layer = model.model.layers[0].self_attn.q_proj
         if streaming_save:
-            assert any(
-                "Final checkpoint shards may be inaccurate" in message
-                for message in messages
-            )
-            torch.testing.assert_close(layer.input_scale, scales[0])
+            with pytest.raises(AssertionError, match="Attempted to write"):
+                run.apply_recipe_modifiers(data)
+            assert not list((tmp_path / "checkpoint").glob("*.safetensors"))
         else:
-            assert any(
-                "Quantizing remaining modules now" in message for message in messages
-            )
+            run.apply_recipe_modifiers(data)
+            layer = model.model.layers[0].self_attn.q_proj
             assert not torch.allclose(layer.input_scale, scales[0])
+        assert any(
+            "Quantizing remaining modules now. "
+            "Final checkpoint shards may be inaccurate" in message
+            for message in messages
+        )
     finally:
         if checkpoint := getattr(model, AsyncWriter.MODEL_ATTRIBUTE, None):
             checkpoint.abort()

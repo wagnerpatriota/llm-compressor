@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Iterator
 
 import torch
-from compressed_tensors.utils import patch_attr
 from loguru import logger
 from torch.utils.data.dataloader import DataLoader
 from tqdm import tqdm
@@ -350,12 +349,7 @@ class SequentialPipeline(CalibrationPipeline):
             # Later pipelines and calibration-end callbacks see fully populated,
             # ordinary CT caches. Saving never rewrites an already streamed shard.
             async_writer.close()
-            with (
-                patch_attr(model, "_llmcompressor_checkpoint", async_writer)
-                if streaming_save
-                else contextlib.nullcontext()
-            ):
-                LifecycleCallbacks.calibration_end()
+            LifecycleCallbacks.calibration_end()
             validate_streaming_checkpoint(model, async_writer)
             if streaming_save:
                 model._llmcompressor_checkpoint = async_writer
